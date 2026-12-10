@@ -21,7 +21,7 @@ logging.basicConfig(
 # ==========================================
 
 TOKEN = (
-    os.getenv("9170799519:AAEXPmBaGamSab-N0ciR8_fa9OPu5-xk4iI")
+    os.getenv("BOT_TOKEN")
     or os.getenv("TELEGRAM_BOT_TOKEN")
     or os.getenv("TELEGRAM_TOKEN")
     or os.getenv("TOKEN")
@@ -251,4 +251,169 @@ def pesan_analisa():
             f"DATA: {data['status'].upper()}\n\n"
             "ANALYSIS STATUS:\n"
             "CANDLE M1-H4: BELUM TERHUBUNG\n"
-            "ICT/SMC: BELUM DIAKT
+            "ICT/SMC: BELUM DIAKTIFKAN\n"
+            "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
+            "SIGNAL: NO TRADE\n\n"
+            "ALASAN:\n"
+            "Data candlestick dan konfirmasi "
+            "strategi belum tersedia."
+        )
+
+    except Exception as error:
+
+        logging.exception("Analysis error")
+
+        return (
+            "ANALISIS BELUM TERSEDIA\n"
+            f"ERROR: {type(error).__name__}"
+        )
+
+
+# ==========================================
+# PROCESS TELEGRAM MESSAGE
+# ==========================================
+
+def proses_pesan(message):
+
+    chat_id = message["chat"]["id"]
+
+    teks = message.get(
+        "text",
+        ""
+    ).strip().lower()
+
+    logging.info(
+        "Pesan diterima: %s",
+        teks
+    )
+
+    if teks in ["/start", "/help"]:
+
+        kirim(
+            chat_id,
+            menu_utama()
+        )
+
+    elif teks == "/status":
+
+        kirim(
+            chat_id,
+            pesan_status()
+        )
+
+    elif teks == "/harga":
+
+        try:
+
+            kirim(
+                chat_id,
+                pesan_harga()
+            )
+
+        except Exception as error:
+
+            logging.exception("Price error")
+
+            kirim(
+                chat_id,
+                "GAGAL MENGAMBIL HARGA GOLD.\n"
+                f"ERROR: {type(error).__name__}"
+            )
+
+    elif teks == "/analisa":
+
+        kirim(
+            chat_id,
+            pesan_analisa()
+        )
+
+    else:
+
+        kirim(
+            chat_id,
+            "Perintah tidak dikenal.\n\n"
+            "Ketik /start untuk melihat menu."
+        )
+
+
+# ==========================================
+# MAIN POLLING
+# ==========================================
+
+def main():
+
+    logging.info(
+        "MASTER CALL AI PRO STARTING..."
+    )
+
+    # Pastikan token valid dan bot dapat diakses.
+    bot_info = telegram("getMe")
+
+    logging.info(
+        "BOT CONNECTED: @%s",
+        bot_info["result"]["username"]
+    )
+
+    # Aktifkan polling, hapus webhook lama.
+    telegram(
+        "deleteWebhook",
+        {
+            "drop_pending_updates": "false"
+        }
+    )
+
+    offset = None
+
+    logging.info(
+        "TELEGRAM POLLING ACTIVE"
+    )
+
+    while True:
+
+        try:
+
+            params = {
+                "timeout": 25
+            }
+
+            if offset is not None:
+                params["offset"] = offset
+
+            result = telegram(
+                "getUpdates",
+                params
+            )
+
+            for update in result.get("result", []):
+
+                offset = update["update_id"] + 1
+
+                if "message" in update:
+
+                    try:
+
+                        proses_pesan(
+                            update["message"]
+                        )
+
+                    except Exception:
+
+                        logging.exception(
+                            "Message processing error"
+                        )
+
+        except Exception:
+
+            logging.exception(
+                "Polling connection error"
+            )
+
+            time.sleep(5)
+
+
+# ==========================================
+# RUN APPLICATION
+# ==========================================
+
+if __name__ == "__main__":
+    main()
