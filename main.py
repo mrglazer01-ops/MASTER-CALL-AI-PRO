@@ -1,65 +1,95 @@
-from flask import Flask, jsonify
-from datetime import datetime
 import os
+import json
+import time
+import urllib.request
+import urllib.parse
 
-app = Flask(__name__)
+TOKEN = os.getenv("BOT_TOKEN")
 
-APP_NAME = "MASTER CALL AI PRO"
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN belum diatur!")
 
-@app.route("/")
-def home():
-    return f"""
-    <html>
-    <head>
-        <title>{APP_NAME}</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            body {{
-                background: #080d18;
-                color: white;
-                font-family: Arial;
-                text-align: center;
-                padding: 30px;
-            }}
-            .box {{
-                background: #142238;
-                padding: 25px;
-                border-radius: 15px;
-                margin-top: 30px;
-            }}
-            h1 {{ color: gold; }}
-            .status {{ color: #00ff99; }}
-        </style>
-    </head>
-    <body>
-        <h1>MASTER CALL AI PRO</h1>
-        <p>ADVANCED XAUUSD TRADING SYSTEM</p>
-        <div class="box">
-            <h2 class="status">SYSTEM ONLINE</h2>
-            <p>Dashboard berhasil dijalankan.</p>
-            <p>Market: XAUUSD / GOLD</p>
-            <p>Mode: DEMO</p>
-            <p>Waktu Server: {datetime.utcnow()} UTC</p>
-            <p>AI Analysis: BELUM TERHUBUNG</p>
-            <p>MT5: BELUM TERHUBUNG</p>
-            <p>Telegram: BELUM TERHUBUNG</p>
-        </div>
-    </body>
-    </html>
-    """
+API = f"https://api.telegram.org/bot{TOKEN}/"
 
-@app.route("/status")
-def status():
-    return jsonify({
-        "app": APP_NAME,
-        "status": "online",
-        "market": "XAUUSD",
-        "mode": "demo",
-        "time": datetime.utcnow().isoformat()
+def telegram(method, data=None):
+    payload = urllib.parse.urlencode(data or {}).encode()
+
+    req = urllib.request.Request(
+        API + method,
+        data=payload
+    )
+
+    with urllib.request.urlopen(req, timeout=40) as response:
+        return json.loads(response.read().decode())
+
+def kirim(chat_id, pesan):
+    telegram("sendMessage", {
+        "chat_id": chat_id,
+        "text": pesan
     })
 
-if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000))
-    )
+def proses_pesan(message):
+    chat_id = message["chat"]["id"]
+    teks = message.get("text", "").strip()
+
+    if teks == "/start":
+        kirim(chat_id,
+            "🔥 MASTER CALL AI PRO\n\n"
+            "Bot berhasil terhubung!\n"
+            "Status: ONLINE\n"
+            "Market: XAUUSD\n"
+            "Mode: DEMO\n\n"
+            "Perintah:\n"
+            "/start - Mulai bot\n"
+            "/status - Cek status\n"
+            "/analisa - Status analisis\n\n"
+            "AI ANALYSIS: BELUM AKTIF"
+        )
+
+    elif teks == "/status":
+        kirim(chat_id,
+            "MASTER CALL AI PRO\n"
+            "Status: ONLINE\n"
+            "Telegram: CONNECTED\n"
+            "AI: BELUM AKTIF"
+        )
+
+    elif teks == "/analisa":
+        kirim(chat_id,
+            "Analisis XAUUSD belum diaktifkan.\n"
+            "Belum ada data harga real-time."
+        )
+
+    else:
+        kirim(chat_id,
+            "Perintah tidak dikenal.\n"
+            "Ketik /start untuk melihat menu."
+        )
+
+print("MASTER CALL AI PRO STARTING...")
+
+# Hapus webhook lama agar polling dapat digunakan
+telegram("deleteWebhook", {"drop_pending_updates": "true"})
+
+offset = None
+
+print("TELEGRAM POLLING ACTIVE")
+
+while True:
+    try:
+        data = {"timeout": 25}
+
+        if offset is not None:
+            data["offset"] = offset
+
+        result = telegram("getUpdates", data)
+
+        for update in result.get("result", []):
+            offset = update["update_id"] + 1
+
+            if "message" in update:
+                proses_pesan(update["message"])
+
+    except Exception as error:
+        print("Connection error:", type(error).__name__)
+        time.sleep(5)
