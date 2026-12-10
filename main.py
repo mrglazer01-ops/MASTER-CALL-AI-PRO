@@ -7,8 +7,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==========================================
-# MASTER CALL AI PRO V3.2
-# INSTITUTIONAL + SNIPER + EARLY WARNING
+# MASTER CALL AI PRO V4
 # ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -27,9 +26,20 @@ TIMEFRAMES = {
 }
 
 CHAT_IDS = set()
-AUTO_ENABLED = True
 LAST_UPDATE_ID = 0
 LAST_ALERT = {}
+
+TRADING_MODE = "DEMO"
+AUTO_TRADING = False
+MT5_CONNECTED = False
+
+MAX_LOT = 0.01
+MAX_OPEN_POSITIONS = 1
+MAX_DAILY_LOSS = 5.0
+
+PAPER_ORDERS = []
+NEXT_TICKET = 1000
+LAST_AUTO_SIGNAL = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,29 +54,18 @@ if not API_KEY:
 
 
 # ==========================================
-# HTTP
+# TELEGRAM
 # ==========================================
-
-def request_json(url, params=None, timeout=25):
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
-
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "MasterCallAIPro/3.2"}
-    )
-
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return json.loads(response.read().decode())
-
 
 def telegram(method, data=None):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
-    body = urllib.parse.urlencode(data or {}).encode()
 
-    req = urllib.request.Request(url, data=body)
+    req = urllib.request.Request(
+        url,
+        data=urllib.parse.urlencode(data or {}).encode()
+    )
 
-    with urllib.request.urlopen(req, timeout=25) as response:
+    with urllib.request.urlopen(req, timeout=30) as response:
         result = json.loads(response.read().decode())
 
     if not result.get("ok"):
@@ -75,16 +74,47 @@ def telegram(method, data=None):
     return result
 
 
-def send_message(chat_id, message):
-    telegram("sendMessage", {
+def send_message(chat_id, message, keyboard=True):
+    data = {
         "chat_id": chat_id,
         "text": message
-    })
+    }
+
+    if keyboard:
+        markup = {
+            "keyboard": [
+                ["📊 ANALISA", "📋 STATUS"],
+                ["🟢 DEMO MODE", "🔴 REAL MODE"],
+                ["🟢 AUTO ON", "⛔ AUTO OFF"],
+                ["🟦 BUY MARKET", "🟥 SELL MARKET"],
+                ["🔵 BUY STOP", "🔴 SELL STOP"],
+                ["📂 OPEN ORDERS", "❌ CANCEL ALL"],
+                ["🛑 STOP ALL"]
+            ],
+            "resize_keyboard": True
+        }
+
+        data["reply_markup"] = json.dumps(markup)
+
+    telegram("sendMessage", data)
 
 
 # ==========================================
-# CANDLE DATA
+# MARKET DATA
 # ==========================================
+
+def request_json(url, params=None):
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "MasterCallAIPro/4.0"}
+    )
+
+    with urllib.request.urlopen(req, timeout=25) as response:
+        return json.loads(response.read().decode())
+
 
 def get_candles(interval):
     data = request_json(
@@ -115,9 +145,8 @@ def get_candles(interval):
         })
 
     if len(candles) < 60:
-        raise RuntimeError("Candle kurang dari 60")
+        raise RuntimeError("Data candle kurang dari 60")
 
-    # Abaikan candle terakhir yang mungkin belum selesai.
     return candles[:-1]
 
 
@@ -136,13 +165,11 @@ def atr(candles, period=14):
         current = candles[i]
         previous = candles[i - 1]
 
-        tr = max(
+        values.append(max(
             current["high"] - current["low"],
             abs(current["high"] - previous["close"]),
             abs(current["low"] - previous["close"])
-        )
-
-        values.append(tr)
+        ))
 
     return sum(values[-period:]) / min(period, len(values))
 
@@ -152,19 +179,18 @@ def get_trend(candles):
 
     fast = sma(closes, 20)
     slow = sma(closes, 50)
-    price = closes[-1]
 
-    if fast > slow and price > fast:
+    if fast > slow and closes[-1] > fast:
         return "BULLISH"
 
-    if fast < slow and price < fast:
+    if fast < slow and closes[-1] < fast:
         return "BEARISH"
 
     return "SIDEWAYS"
 
 
 # ==========================================
-# SWING STRUCTURE
+# MARKET STRUCTURE
 # ==========================================
 
 def get_pivots(candles, window=2):
@@ -198,46 +224,39 @@ def get_structure(candles):
     result = {
         "structure": "UNKNOWN",
         "bos": "NONE",
-        "choch": "NONE",
-        "high": None,
-        "low": None
+        "choch": "NOT_CONFIRMED"
     }
 
     if len(highs) < 2 or len(lows) < 2:
         return result
 
-    previous_high = highs[-2][1]
-    last_high = highs[-1][1]
+    ph = highs[-2][1]
+    lh = highs[-1][1]
 
-    previous_low = lows[-2][1]
-    last_low = lows[-1][1]
+    pl = lows[-2][1]
+    ll = lows[-1][1]
 
-    close = candles[-1]["close"]
-
-    if last_high > previous_high and last_low > previous_low:
+    if lh > ph and ll > pl:
         result["structure"] = "HH / HL"
 
-    elif last_high < previous_high and last_low < previous_low:
+    elif lh < ph and ll < pl:
         result["structure"] = "LH / LL"
 
-    result["high"] = last_high
-    result["low"] = last_low
-
-    if close > last_high:
+    if candles[-1]["close"] > lh:
         result["bos"] = "BULLISH"
 
-    elif close < last_low:
+    elif candles[-1]["close"] < ll:
         result["bos"] = "BEARISH"
 
     return result
 
 
 # ==========================================
-# FVG
+# ICT - FVG
 # ==========================================
 
 def find_fvg(candles):
-    for i in range(len(candles)-1, max(1, len(candles)-20), -1):
+    for i in range(len(candles)-1, max(2, len(candles)-20), -1):
         first = candles[i-2]
         third = candles[i]
 
@@ -259,20 +278,20 @@ def find_fvg(candles):
 
 
 # ==========================================
-# LIQUIDITY SWEEP
+# LIQUIDITY
 # ==========================================
 
 def find_liquidity(candles):
     recent = candles[-21:-1]
     last = candles[-1]
 
-    previous_high = max(c["high"] for c in recent)
-    previous_low = min(c["low"] for c in recent)
+    high = max(c["high"] for c in recent)
+    low = min(c["low"] for c in recent)
 
-    if last["high"] > previous_high and last["close"] < previous_high:
+    if last["high"] > high and last["close"] < high:
         return "BUY-SIDE SWEPT"
 
-    if last["low"] < previous_low and last["close"] > previous_low:
+    if last["low"] < low and last["close"] > low:
         return "SELL-SIDE SWEPT"
 
     return "NONE"
@@ -293,21 +312,13 @@ def find_order_block(candles):
             current["close"] < current["open"]
             and following["close"] > current["high"]
         ):
-            return (
-                "BULLISH",
-                current["low"],
-                current["high"]
-            )
+            return ("BULLISH", current["low"], current["high"])
 
         if (
             current["close"] > current["open"]
             and following["close"] < current["low"]
         ):
-            return (
-                "BEARISH",
-                current["low"],
-                current["high"]
-            )
+            return ("BEARISH", current["low"], current["high"])
 
     return None
 
@@ -420,14 +431,12 @@ def analyze():
     warning = "NO WARNING"
     signal = "NO TRADE"
 
-    # EARLY WARNING
     if institutional == "BUY" and m15 == "BULLISH":
         warning = "PREPARE BUY"
 
     elif institutional == "SELL" and m15 == "BEARISH":
         warning = "PREPARE SELL"
 
-    # SNIPER CONFIRMATION
     if (
         institutional == "BUY"
         and m15 == "BULLISH"
@@ -465,35 +474,18 @@ def analyze():
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-    fvg_text = "NONE"
-
-    if fvg:
-        fvg_text = (
-            f"{fvg['type']} FVG "
-            f"{fvg['low']:.2f}-{fvg['high']:.2f}"
-        )
-
-    ob_text = "NONE"
-
-    if ob:
-        ob_text = (
-            f"{ob[0]} OB "
-            f"{ob[1]:.2f}-{ob[2]:.2f}"
-        )
-
     report = f"""
-🔥 MASTER CALL AI PRO V3.2
-INSTITUTIONAL + SNIPER
+🔥 MASTER CALL AI PRO V4
 
 MARKET: {SYMBOL}
-DATA UTC: {now}
+UTC: {now}
 
-INSTITUTIONAL ENGINE
+INSTITUTIONAL
 H4: {h4}
 H1: {h1}
 M15: {m15}
 
-SNIPER ENGINE
+SNIPER
 M5: {m5}
 M1: {m1}
 
@@ -501,10 +493,11 @@ ICT / SMC
 STRUCTURE: {structure5['structure']}
 BOS M5: {structure5['bos']}
 BOS M1: {structure1['bos']}
+CHoCH: {structure1['choch']}
 LIQUIDITY: {liquidity}
 
-FVG: {fvg_text}
-ORDER BLOCK: {ob_text}
+FVG: {fvg}
+ORDER BLOCK: {ob}
 
 MSNR
 SUPPORT: {support:.2f}
@@ -513,34 +506,145 @@ SETUP: {setup}
 
 PRICE: {price:.2f}
 
-EARLY WARNING: {warning}
+WARNING: {warning}
 FINAL SIGNAL: {signal}
 RULE SCORE: {score}/100
 """
 
-    if signal in ("CONFIRMED BUY", "CONFIRMED SELL"):
+    if signal != "NO TRADE":
         report += f"""
 ENTRY: {entry:.2f}
-STOP LOSS: {sl:.2f}
+SL: {sl:.2f}
 TP1: {tp1:.2f}
 TP2: {tp2:.2f}
 TP3: {tp3:.2f}
 """
 
-    elif warning != "NO WARNING":
-        report += "\nALASAN: Menunggu konfirmasi sniper M1.\n"
-
-    else:
-        report += "\nALASAN: Setup belum memenuhi syarat.\n"
-
     report += """
-MODE: SIGNAL ONLY / DEMO
-Twelve Data bukan harga Bid/Ask broker.
+MODE: DEMO / SIGNAL ONLY
+Harga Twelve Data bukan Bid/Ask broker.
 Rule Score bukan probabilitas profit.
-Tidak ada eksekusi order MT5.
+Belum terhubung ke MT5 Vantage.
 """
 
-    return report, warning, signal, price
+    return {
+        "report": report,
+        "warning": warning,
+        "signal": signal,
+        "price": price,
+        "atr": volatility,
+        "support": support,
+        "resistance": resistance,
+        "entry": entry,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "tp3": tp3
+    }
+
+
+# ==========================================
+# DEMO ORDER ENGINE
+# ==========================================
+
+def count_open_orders():
+    return sum(
+        1 for order in PAPER_ORDERS
+        if order["status"] == "OPEN"
+    )
+
+
+def create_order(side, order_type, price, volatility):
+    global NEXT_TICKET
+
+    if TRADING_MODE != "DEMO":
+        return "REAL MODE BELUM TERSEDIA."
+
+    if count_open_orders() >= MAX_OPEN_POSITIONS:
+        return "Batas posisi DEMO sudah tercapai."
+
+    if volatility <= 0:
+        return "Volatilitas tidak valid."
+
+    entry = price
+
+    if order_type == "BUY STOP":
+        entry = price + volatility * 0.5
+
+    elif order_type == "SELL STOP":
+        entry = price - volatility * 0.5
+
+    if side == "BUY":
+        sl = entry - volatility * 1.5
+        tp = entry + volatility * 2.5
+
+    else:
+        sl = entry + volatility * 1.5
+        tp = entry - volatility * 2.5
+
+    status = "PENDING" if "STOP" in order_type else "OPEN"
+
+    order = {
+        "ticket": NEXT_TICKET,
+        "side": side,
+        "type": order_type,
+        "entry": entry,
+        "sl": sl,
+        "tp": tp,
+        "lot": MAX_LOT,
+        "status": status
+    }
+
+    PAPER_ORDERS.append(order)
+    NEXT_TICKET += 1
+
+    return f"""
+DEMO ORDER BERHASIL DIBUAT
+
+TICKET: {order['ticket']}
+TYPE: {order_type}
+SIDE: {side}
+LOT: {MAX_LOT}
+ENTRY: {entry:.2f}
+SL: {sl:.2f}
+TP: {tp:.2f}
+
+STATUS: {status}
+
+SIMULASI INTERNAL.
+BELUM DIKIRIM KE BROKER MT5.
+"""
+
+
+def cancel_all():
+    count = 0
+
+    for order in PAPER_ORDERS:
+        if order["status"] in ("OPEN", "PENDING"):
+            order["status"] = "CANCELLED"
+            count += 1
+
+    return f"{count} ORDER DEMO DIBATALKAN."
+
+
+def order_report():
+    if not PAPER_ORDERS:
+        return "BELUM ADA ORDER DEMO."
+
+    lines = ["MASTER CALL AI PRO - ORDER LIST"]
+
+    for order in PAPER_ORDERS[-20:]:
+        lines.append(
+            f"""
+TICKET: {order['ticket']}
+TYPE: {order['type']}
+ENTRY: {order['entry']:.2f}
+LOT: {order['lot']}
+STATUS: {order['status']}
+"""
+        )
+
+    return "\n".join(lines)
 
 
 # ==========================================
@@ -548,60 +652,140 @@ Tidak ada eksekusi order MT5.
 # ==========================================
 
 def handle_message(message):
-    global AUTO_ENABLED
+    global AUTO_TRADING, TRADING_MODE, LAST_AUTO_SIGNAL
 
     chat_id = str(message["chat"]["id"])
-    command = message.get("text", "").strip().split()[0].lower()
+    CHAT_IDS.add(chat_id)
+
+    command = message.get("text", "").strip()
+
+    if not command:
+        return
 
     if command == "/start":
-        CHAT_IDS.add(chat_id)
-
         send_message(chat_id, """
-🔥 MASTER CALL AI PRO V3.2
+🔥 MASTER CALL AI PRO V4
 
 BOT ONLINE
 
-ICT + SMC + MSNR
-INSTITUTIONAL + SNIPER
+Pilih menu di bawah.
 
-Perintah:
-/start
-/status
-/analisa
-/auto_on
-/auto_off
+Mode awal: DEMO
+REAL: TERKUNCI
+MT5: BELUM TERHUBUNG
 """)
 
-    elif command == "/status":
-        send_message(chat_id, f"""
-MASTER CALL AI PRO V3.2
-STATUS: ONLINE
-MARKET: {SYMBOL}
-AUTO: {AUTO_ENABLED}
-INTERVAL: {AUTO_INTERVAL} DETIK
-MODE: SIGNAL ONLY / DEMO
-""")
-
-    elif command == "/analisa":
+    elif command in ("/analisa", "📊 ANALISA"):
         try:
-            report, warning, signal, price = analyze()
-            send_message(chat_id, report)
-
+            result = analyze()
+            send_message(chat_id, result["report"])
         except Exception as error:
             logging.exception("Analysis error")
+            send_message(chat_id, "ANALYSIS ERROR:\n" + str(error)[:500])
+
+    elif command in ("/status", "📋 STATUS"):
+        send_message(chat_id, f"""
+MASTER CALL AI PRO V4
+
+BOT: ONLINE
+MARKET: {SYMBOL}
+MODE: {TRADING_MODE}
+AUTO ANALYSIS: ON
+AUTO TRADING: {AUTO_TRADING}
+MT5 CONNECTED: {MT5_CONNECTED}
+OPEN DEMO ORDERS: {count_open_orders()}
+MAX LOT: {MAX_LOT}
+""")
+
+    elif command in ("🟢 DEMO MODE", "/demo"):
+        TRADING_MODE = "DEMO"
+        send_message(chat_id, "DEMO MODE AKTIF.")
+
+    elif command in ("🔴 REAL MODE", "/real"):
+        send_message(chat_id, """
+REAL MODE DITOLAK.
+
+MT5 Vantage belum terhubung.
+Eksekusi REAL masih terkunci.
+""")
+
+    elif command in ("🟢 AUTO ON", "/auto_on"):
+        AUTO_TRADING = True
+        send_message(chat_id, """
+AUTO TRADING DEMO AKTIF.
+
+Order hanya berupa simulasi.
+Tidak ada transaksi broker.
+""")
+
+    elif command in ("⛔ AUTO OFF", "/auto_off"):
+        AUTO_TRADING = False
+        send_message(chat_id, "AUTO TRADING DIMATIKAN.")
+
+    elif command in ("🟦 BUY MARKET", "/buy"):
+        try:
+            result = analyze()
             send_message(
                 chat_id,
-                "ANALYSIS ERROR:\n" + str(error)[:800]
+                create_order(
+                    "BUY", "BUY MARKET",
+                    result["price"], result["atr"]
+                )
             )
+        except Exception as error:
+            send_message(chat_id, "ERROR: " + str(error)[:400])
 
-    elif command == "/auto_on":
-        CHAT_IDS.add(chat_id)
-        AUTO_ENABLED = True
-        send_message(chat_id, "AUTO ANALYSIS AKTIF.")
+    elif command in ("🟥 SELL MARKET", "/sell"):
+        try:
+            result = analyze()
+            send_message(
+                chat_id,
+                create_order(
+                    "SELL", "SELL MARKET",
+                    result["price"], result["atr"]
+                )
+            )
+        except Exception as error:
+            send_message(chat_id, "ERROR: " + str(error)[:400])
 
-    elif command == "/auto_off":
-        AUTO_ENABLED = False
-        send_message(chat_id, "AUTO ANALYSIS DIMATIKAN.")
+    elif command in ("🔵 BUY STOP", "/buystop"):
+        try:
+            result = analyze()
+            send_message(
+                chat_id,
+                create_order(
+                    "BUY", "BUY STOP",
+                    result["price"], result["atr"]
+                )
+            )
+        except Exception as error:
+            send_message(chat_id, "ERROR: " + str(error)[:400])
+
+    elif command in ("🔴 SELL STOP", "/sellstop"):
+        try:
+            result = analyze()
+            send_message(
+                chat_id,
+                create_order(
+                    "SELL", "SELL STOP",
+                    result["price"], result["atr"]
+                )
+            )
+        except Exception as error:
+            send_message(chat_id, "ERROR: " + str(error)[:400])
+
+    elif command in ("📂 OPEN ORDERS", "/orders"):
+        send_message(chat_id, order_report())
+
+    elif command in ("❌ CANCEL ALL", "/cancel"):
+        send_message(chat_id, cancel_all())
+
+    elif command in ("🛑 STOP ALL", "/stop"):
+        AUTO_TRADING = False
+        send_message(
+            chat_id,
+            "STOP ALL AKTIF.\nAUTO TRADING OFF.\n" + cancel_all()
+        )
 
     else:
         send_message(chat_id, "Perintah tidak dikenal. Ketik /start.")
@@ -612,9 +796,9 @@ MODE: SIGNAL ONLY / DEMO
 # ==========================================
 
 def main():
-    global LAST_UPDATE_ID
+    global LAST_UPDATE_ID, LAST_AUTO_SIGNAL
 
-    logging.info("MASTER CALL AI PRO V3.2 STARTED")
+    logging.info("MASTER CALL AI PRO V4 STARTED")
 
     telegram("deleteWebhook", {
         "drop_pending_updates": "false"
@@ -637,22 +821,56 @@ def main():
                 if "message" in update:
                     handle_message(update["message"])
 
-            if AUTO_ENABLED and time.time() >= next_auto:
+            if time.time() >= next_auto:
                 if CHAT_IDS:
                     try:
-                        report, warning, signal, price = analyze()
+                        result = analyze()
 
-                        state = f"{warning}_{signal}"
+                        state = (
+                            result["warning"] + "_" +
+                            result["signal"]
+                        )
 
-                        if state not in ("NO WARNING_NO TRADE",):
-                            if LAST_ALERT.get("all") != state:
-                                for chat_id in list(CHAT_IDS):
-                                    try:
-                                        send_message(chat_id, report)
-                                    except Exception:
-                                        logging.exception("Telegram send error")
+                        if state != LAST_ALERT.get("all"):
+                            for chat_id in list(CHAT_IDS):
+                                send_message(
+                                    chat_id,
+                                    result["report"]
+                                )
 
-                                LAST_ALERT["all"] = state
+                            LAST_ALERT["all"] = state
+
+                        signal = result["signal"]
+
+                        if (
+                            AUTO_TRADING
+                            and TRADING_MODE == "DEMO"
+                            and signal in (
+                                "CONFIRMED BUY",
+                                "CONFIRMED SELL"
+                            )
+                            and signal != LAST_AUTO_SIGNAL
+                        ):
+                            side = (
+                                "BUY"
+                                if signal == "CONFIRMED BUY"
+                                else "SELL"
+                            )
+
+                            order_message = create_order(
+                                side,
+                                side + " MARKET",
+                                result["price"],
+                                result["atr"]
+                            )
+
+                            for chat_id in list(CHAT_IDS):
+                                send_message(
+                                    chat_id,
+                                    "AUTO DEMO:\n" + order_message
+                                )
+
+                            LAST_AUTO_SIGNAL = signal
 
                     except Exception:
                         logging.exception("Auto analysis error")
