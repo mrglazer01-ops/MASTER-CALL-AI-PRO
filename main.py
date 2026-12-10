@@ -7,7 +7,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # =========================================================
-# MASTER CALL AI PRO V4.2 - ANALYSIS + DEMO PAPER ORDERS
+# MASTER CALL AI PRO V4.3 - ANALYSIS + DEMO PAPER ORDERS
 # No real MT5 execution. REAL mode remains locked.
 # =========================================================
 
@@ -73,7 +73,7 @@ def send_message(chat_id, message, keyboard=True):
             "keyboard": [
                 ["📊 ANALISA", "📋 STATUS"],
                 ["🟢 DEMO MODE", "🔴 REAL MODE"],
-                ["🟢 AUTO ON", "⛔ AUTO OFF"],
+                ["🎯 SNIPER AUTO ON", "⛔ AUTO OFF"],
                 ["🟦 BUY MARKET", "🟥 SELL MARKET"],
                 ["🔵 BUY STOP", "🔴 SELL STOP"],
                 ["📂 OPEN ORDERS", "❌ CANCEL ALL"],
@@ -92,7 +92,7 @@ def request_json(url, params=None):
         url += "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "MasterCallAIPro/4.2"}
+        headers={"User-Agent": "MasterCallAIPro/4.3"}
     )
     with urllib.request.urlopen(req, timeout=25) as response:
         return json.loads(response.read().decode())
@@ -340,6 +340,32 @@ def get_msnr(candles, volatility):
     return support, resistance, setup, breakout_retest
 
 
+# ------------------------- SNIPER CANDLE CONFIRMATION -------------------------
+
+def candle_confirmation(candles, direction):
+    """Konfirmasi candle tertutup berbasis arah body dan posisi penutupan."""
+    if len(candles) < 3:
+        return False
+    last = candles[-1]
+    previous = candles[-2]
+    candle_range = max(last["high"] - last["low"], 1e-9)
+    close_position = (last["close"] - last["low"]) / candle_range
+
+    if direction == "BULLISH":
+        return (
+            last["close"] > last["open"]
+            and last["close"] > previous["close"]
+            and close_position >= 0.65
+        )
+    if direction == "BEARISH":
+        return (
+            last["close"] < last["open"]
+            and last["close"] < previous["close"]
+            and close_position <= 0.35
+        )
+    return False
+
+
 # ------------------------- COMPLETE ANALYSIS -------------------------
 
 def analyze():
@@ -428,8 +454,16 @@ def analyze():
         (direction == "BULLISH" and retest == "BULLISH BREAKOUT + RETEST")
         or (direction == "BEARISH" and retest == "BEARISH BREAKOUT + RETEST")
     )
+    sniper_m1_confirmed = candle_confirmation(c1, direction)
+    sniper_m5_confirmed = candle_confirmation(c5, direction)
+    sniper_candle_confirmed = sniper_m1_confirmed or sniper_m5_confirmed
 
-    if aligned and (structure_confirmed or retest_confirmed) and score >= MIN_CONFIDENCE:
+    if (
+        aligned
+        and (structure_confirmed or retest_confirmed)
+        and sniper_candle_confirmed
+        and score >= MIN_CONFIDENCE
+    ):
         signal = "CONFIRMED BUY" if direction == "BULLISH" else "CONFIRMED SELL"
 
     entry = price
@@ -444,6 +478,24 @@ def analyze():
         tp1 = entry - volatility * 1.5
         tp2 = entry - volatility * 2.5
         tp3 = entry - volatility * 3.5
+
+    # Pending stop simulasi ditempatkan di luar high/low candle M5/M1 terakhir.
+    pending_type = "NONE"
+    pending_entry = pending_sl = pending_tp1 = pending_tp2 = pending_tp3 = None
+    if direction == "BULLISH" and volatility > 0:
+        pending_type = "BUY STOP"
+        pending_entry = max(c5[-1]["high"], c1[-1]["high"]) + volatility * 0.10
+        pending_sl = pending_entry - volatility * 1.5
+        pending_tp1 = pending_entry + volatility * 1.5
+        pending_tp2 = pending_entry + volatility * 2.5
+        pending_tp3 = pending_entry + volatility * 3.5
+    elif direction == "BEARISH" and volatility > 0:
+        pending_type = "SELL STOP"
+        pending_entry = min(c5[-1]["low"], c1[-1]["low"]) - volatility * 0.10
+        pending_sl = pending_entry + volatility * 1.5
+        pending_tp1 = pending_entry - volatility * 1.5
+        pending_tp2 = pending_entry - volatility * 2.5
+        pending_tp3 = pending_entry - volatility * 3.5
 
     plan_entry = price
     plan_sl = plan_tp1 = plan_tp2 = plan_tp3 = None
@@ -465,7 +517,7 @@ def analyze():
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     report = f"""
-🔥 MASTER CALL AI PRO V4.2
+🔥 MASTER CALL AI PRO V4.3
 
 MARKET: {SYMBOL}
 DATA: Twelve Data
@@ -500,6 +552,8 @@ BREAKOUT / RETEST: {retest}
 PRICE: {price:.2f}
 ATR M5: {volatility:.2f}
 
+SNIPER CANDLE M1: {"CONFIRMED" if sniper_m1_confirmed else "NOT_CONFIRMED"}
+SNIPER CANDLE M5: {"CONFIRMED" if sniper_m5_confirmed else "NOT_CONFIRMED"}
 EARLY WARNING: {warning}
 FINAL SIGNAL: {signal}
 RULE SCORE: {score}/100
@@ -525,6 +579,18 @@ TP1: {plan_tp1:.2f}
 TP2: {plan_tp2:.2f}
 TP3: {plan_tp3:.2f}
 TUNGGU KONFIRMASI FINAL SIGNAL.
+"""
+
+    if pending_entry is not None:
+        report += f"""
+SNIPER PENDING PLAN (SIMULASI DEMO)
+TYPE: {pending_type}
+ENTRY: {pending_entry:.2f}
+SL: {pending_sl:.2f}
+TP1: {pending_tp1:.2f}
+TP2: {pending_tp2:.2f}
+TP3: {pending_tp3:.2f}
+AKTIVASI: HANYA JIKA HARGA MENYENTUH ENTRY.
 """
 
     if paper_events:
@@ -557,7 +623,15 @@ REAL EXECUTION: TERKUNCI.
         "plan_sl": plan_sl,
         "plan_tp1": plan_tp1,
         "plan_tp2": plan_tp2,
-        "plan_tp3": plan_tp3
+        "plan_tp3": plan_tp3,
+        "pending_type": pending_type,
+        "pending_entry": pending_entry,
+        "pending_sl": pending_sl,
+        "pending_tp1": pending_tp1,
+        "pending_tp2": pending_tp2,
+        "pending_tp3": pending_tp3,
+        "sniper_m1_confirmed": sniper_m1_confirmed,
+        "sniper_m5_confirmed": sniper_m5_confirmed
     }
 
 
@@ -618,6 +692,45 @@ def create_order(side, order_type, price, volatility):
     )
 
 
+def create_sniper_pending(result):
+    """Membuat pending stop internal DEMO hanya dari final signal."""
+    global NEXT_TICKET
+    if TRADING_MODE != "DEMO":
+        return "REAL MODE TERKUNCI."
+    if result["signal"] not in ("CONFIRMED BUY", "CONFIRMED SELL"):
+        return "TIDAK ADA FINAL SIGNAL. Pending sniper tidak dibuat."
+    if count_open_orders() >= MAX_OPEN_POSITIONS:
+        return "Batas order aktif DEMO tercapai."
+    if result.get("pending_entry") is None:
+        return "Harga pending tidak valid."
+
+    side = "BUY" if result["signal"] == "CONFIRMED BUY" else "SELL"
+    order_type = side + " STOP"
+    order = {
+        "ticket": NEXT_TICKET,
+        "side": side,
+        "type": order_type,
+        "entry": result["pending_entry"],
+        "sl": result["pending_sl"],
+        "tp": result["pending_tp2"],
+        "lot": MAX_LOT,
+        "status": "PENDING"
+    }
+    PAPER_ORDERS.append(order)
+    NEXT_TICKET += 1
+    return (
+        "SNIPER PENDING DEMO DIBUAT\\n"
+        f"TICKET: {order['ticket']}\\n"
+        f"TYPE: {order_type}\\n"
+        f"LOT: {MAX_LOT}\\n"
+        f"ENTRY: {order['entry']:.2f}\\n"
+        f"SL: {order['sl']:.2f}\\n"
+        f"TP: {order['tp']:.2f} (TP2)\\n"
+        "STATUS: PENDING\\n\\n"
+        "SIMULASI INTERNAL - TIDAK DIKIRIM KE MT5/BROKER."
+    )
+
+
 def update_paper_orders(candle):
     """Simulasi aktivasi pending dan SL/TP berdasarkan candle M5; bukan broker."""
     events = []
@@ -667,7 +780,7 @@ def cancel_all():
 def order_report():
     if not PAPER_ORDERS:
         return "BELUM ADA ORDER DEMO."
-    lines = ["MASTER CALL AI PRO V4.2 - PAPER ORDER LIST"]
+    lines = ["MASTER CALL AI PRO V4.3 - PAPER ORDER LIST"]
     for order in PAPER_ORDERS[-15:]:
         lines.append(
             f"#{order['ticket']} | {order['type']} | "
@@ -690,7 +803,7 @@ def handle_message(message):
 
     if command == "/start":
         send_message(chat_id, """
-🔥 MASTER CALL AI PRO V4.2
+🔥 MASTER CALL AI PRO V4.3
 
 BOT ONLINE
 Mode awal: DEMO
@@ -699,7 +812,7 @@ MT5 Vantage: BELUM TERHUBUNG
 REAL EXECUTION: TERKUNCI
 
 Gunakan ANALISA untuk menguji data pasar.
-Pending BUY STOP/SELL STOP dan SL/TP hanya simulasi internal DEMO.
+AUTO SNIPER membuat pending BUY STOP/SELL STOP hanya setelah FINAL SIGNAL terkonfirmasi. Semua order hanya simulasi internal DEMO.
 """)
 
     elif command in ("/analisa", "📊 ANALISA"):
@@ -712,7 +825,7 @@ Pending BUY STOP/SELL STOP dan SL/TP hanya simulasi internal DEMO.
 
     elif command in ("/status", "📋 STATUS"):
         send_message(chat_id, f"""
-MASTER CALL AI PRO V4.2
+MASTER CALL AI PRO V4.3
 BOT: ONLINE
 MARKET: {SYMBOL}
 MODE: {TRADING_MODE}
@@ -730,9 +843,9 @@ REAL EXECUTION: LOCKED
     elif command in ("🔴 REAL MODE", "/real"):
         send_message(chat_id, "REAL MODE TERKUNCI. MT5 Vantage belum terhubung dan tervalidasi.")
 
-    elif command in ("🟢 AUTO ON", "/auto_on"):
+    elif command in ("🟢 AUTO ON", "🎯 SNIPER AUTO ON", "/auto_on"):
         AUTO_TRADING = True
-        send_message(chat_id, "AUTO SIGNAL + PAPER ORDER DEMO AKTIF. BUKAN order broker.")
+        send_message(chat_id, "AUTO SNIPER DEMO AKTIF. Pending BUY STOP/SELL STOP hanya dibuat setelah FINAL SIGNAL terkonfirmasi. BUKAN order broker.")
 
     elif command in ("⛔ AUTO OFF", "/auto_off"):
         AUTO_TRADING = False
@@ -773,7 +886,7 @@ REAL EXECUTION: LOCKED
 def main():
     global LAST_UPDATE_ID, LAST_AUTO_SIGNAL
 
-    logging.info("MASTER CALL AI PRO V4.2 STARTED")
+    logging.info("MASTER CALL AI PRO V4.3 STARTED")
     telegram("deleteWebhook", {"drop_pending_updates": "false"})
     telegram("getMe")
 
@@ -811,10 +924,7 @@ def main():
                             and signal != LAST_AUTO_SIGNAL
                         ):
                             side = "BUY" if signal == "CONFIRMED BUY" else "SELL"
-                            order_message = create_order(
-                                side, side + " MARKET",
-                                result["price"], result["atr"]
-                            )
+                            order_message = create_sniper_pending(result)
                             for chat_id in list(CHAT_IDS):
                                 send_message(chat_id, "AUTO DEMO PAPER ORDER:\n" + order_message)
                             LAST_AUTO_SIGNAL = signal
