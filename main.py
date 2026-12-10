@@ -1,23 +1,40 @@
 import os
-import json
 import time
+import json
 import logging
 import urllib.parse
 import urllib.request
-import urllib.error
 from datetime import datetime, timezone
 
 # ==========================================
-# MASTER CALL AI PRO V3
-# ICT + SMC + MSNR + MULTI TIMEFRAME
+# MASTER CALL AI PRO V3.1
+# ICT + SMC + MSNR + SNIPER SCALPING
 # ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
 SYMBOL = os.getenv("TWELVE_DATA_SYMBOL", "XAU/USD")
-AUTO_INTERVAL = max(60, int(os.getenv("AUTO_INTERVAL_SECONDS", "60")))
+AUTO_INTERVAL = max(300, int(os.getenv("AUTO_INTERVAL_SECONDS", "300")))
 MIN_CONFIDENCE = int(os.getenv("MIN_CONFIDENCE", "75"))
+
+TIMEFRAMES = {
+    "H4": "4h",
+    "H1": "1h",
+    "M15": "15min",
+    "M5": "5min",
+    "M1": "1min"
+}
+
+CHAT_IDS = set()
+AUTO_ENABLED = True
+LAST_SIGNAL = {}
+LAST_UPDATE_ID = 0
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN belum diatur!")
@@ -25,162 +42,116 @@ if not TOKEN:
 if not API_KEY:
     raise RuntimeError("TWELVE_DATA_API_KEY belum diatur!")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
-)
-
-log = logging.getLogger("MASTER_CALL")
-
-TG = f"https://api.telegram.org/bot{TOKEN}/"
-TD = "https://api.twelvedata.com/time_series"
-
-TIMEFRAMES = {
-    "M1": "1min",
-    "M5": "5min",
-    "M15": "15min",
-    "H1": "1h",
-    "H4": "4h"
-}
-
-LAST_UPDATE = 0
-CHAT_IDS = set()
-LAST_ALERT = {}
-AUTO_ENABLED = True
-
 
 # ==========================================
-# HTTP
+# HTTP REQUEST
 # ==========================================
 
-def request_json(url, data=None, timeout=25):
+def request_json(url, params=None, timeout=20):
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+
     req = urllib.request.Request(
         url,
-        data=data,
-        headers={"User-Agent": "MasterCallAIPro/3.0"}
+        headers={"User-Agent": "MasterCallAIPro/3.1"}
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode())
-
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")
-        raise RuntimeError(f"HTTP {e.code}: {body[:300]}")
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read().decode())
 
 
-def telegram(method, payload=None):
-    url = TG + method
-    data = None
+def telegram(method, data=None):
+    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
 
-    if payload is not None:
-        data = urllib.parse.urlencode(payload).encode()
+    body = urllib.parse.urlencode(data or {}).encode()
 
-    result = request_json(url, data)
+    req = urllib.request.Request(url, data=body)
 
-    if not result.get("ok"):
-        raise RuntimeError(str(result))
-
-    return result.get("result")
+    with urllib.request.urlopen(req, timeout=25) as response:
+        return json.loads(response.read().decode())
 
 
-def send(chat_id, message):
+def send_message(chat_id, message):
     telegram("sendMessage", {
-        "chat_id": str(chat_id),
-        "text": message[:4000]
+        "chat_id": chat_id,
+        "text": message
     })
 
 
 # ==========================================
-# DATA CANDLE
+# MARKET DATA
 # ==========================================
 
-def get_candles(tf, size=100):
+def get_candles(interval):
+    data = request_json(
+        "https://api.twelvedata.com/time_series",
+        {
+            "symbol": SYMBOL,
+            "interval": interval,
+            "outputsize": 100,
+            "timezone": "UTC",
+            "apikey": API_KEY
+        }
+    )
 
-    if tf not in TIMEFRAMES:
-        raise RuntimeError("Timeframe tidak dikenal!")
-
-    params = {
-        "symbol": SYMBOL,
-        "interval": TIMEFRAMES[tf],
-        "outputsize": str(size),
-        "timezone": "UTC",
-        "apikey": API_KEY
-    }
-
-    url = TD + "?" + urllib.parse.urlencode(params)
-    result = request_json(url)
-
-    if "values" not in result:
-        raise RuntimeError(
-            result.get("message", str(result))
-        )
+    if "values" not in data:
+        raise RuntimeError(data.get("message", "Data candle tidak tersedia"))
 
     candles = []
 
-    for x in reversed(result["values"]):
-        try:
-            candles.append({
-                "time": x["datetime"],
-                "open": float(x["open"]),
-                "high": float(x["high"]),
-                "low": float(x["low"]),
-                "close": float(x["close"])
-            })
-        except (KeyError, ValueError, TypeError):
-            continue
+    for row in reversed(data["values"]):
+        candles.append({
+            "time": row["datetime"],
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"])
+        })
 
-    if len(candles) < 55:
-        raise RuntimeError(
-            f"Data {tf} tidak cukup: {len(candles)} candle"
-        )
+    if len(candles) < 60:
+        raise RuntimeError("Jumlah candle tidak mencukupi")
 
-    return candles
+    # Abaikan candle terakhir yang mungkin belum selesai.
+    return candles[:-1]
 
 
 # ==========================================
-# INDIKATOR
+# TECHNICAL INDICATORS
 # ==========================================
 
 def sma(values, period):
-    if len(values) < period:
-        return None
     return sum(values[-period:]) / period
 
 
 def atr(candles, period=14):
-
-    tr = []
+    values = []
 
     for i in range(1, len(candles)):
-        c = candles[i]
-        previous = candles[i-1]["close"]
+        current = candles[i]
+        previous = candles[i - 1]
 
-        tr.append(max(
-            c["high"] - c["low"],
-            abs(c["high"] - previous),
-            abs(c["low"] - previous)
-        ))
+        tr = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"])
+        )
 
-    if len(tr) < period:
-        return None
+        values.append(tr)
 
-    return sum(tr[-period:]) / period
+    return sum(values[-period:]) / min(period, len(values))
 
 
-def get_trend(candles):
+def trend(candles):
+    closes = [c["close"] for c in candles]
 
-    closes = [x["close"] for x in candles]
-
-    ma20 = sma(closes, 20)
-    ma50 = sma(closes, 50)
-
+    fast = sma(closes, 20)
+    slow = sma(closes, 50)
     price = closes[-1]
 
-    if price > ma20 and ma20 > ma50:
+    if fast > slow and price > fast:
         return "BULLISH"
 
-    if price < ma20 and ma20 < ma50:
+    if fast < slow and price < fast:
         return "BEARISH"
 
     return "SIDEWAYS"
@@ -190,657 +161,389 @@ def get_trend(candles):
 # MARKET STRUCTURE
 # ==========================================
 
-def pivots(candles):
-
+def get_pivots(candles, window=2):
     highs = []
     lows = []
 
-    for i in range(2, len(candles)-2):
-
+    for i in range(window, len(candles) - window):
         high = candles[i]["high"]
         low = candles[i]["low"]
 
         if all(
             high > candles[j]["high"]
-            for j in range(i-2, i)
-        ) and all(
-            high >= candles[j]["high"]
-            for j in range(i+1, i+3)
+            for j in range(i-window, i+window+1)
+            if j != i
         ):
-            highs.append(high)
+            highs.append((i, high))
 
         if all(
             low < candles[j]["low"]
-            for j in range(i-2, i)
-        ) and all(
-            low <= candles[j]["low"]
-            for j in range(i+1, i+3)
+            for j in range(i-window, i+window+1)
+            if j != i
         ):
-            lows.append(low)
+            lows.append((i, low))
 
     return highs, lows
 
 
-def market_structure(candles):
+def structure(candles):
+    highs, lows = get_pivots(candles)
 
-    highs, lows = pivots(candles)
-
-    price = candles[-1]["close"]
-
-    label = "RANGE"
-
-    if len(highs) >= 2 and len(lows) >= 2:
-
-        if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
-            label = "HH / HL"
-
-        elif highs[-1] < highs[-2] and lows[-1] < lows[-2]:
-            label = "LH / LL"
-
-    swing_high = highs[-1] if highs else None
-    swing_low = lows[-1] if lows else None
-
-    bos = "NONE"
-    choch = "NONE"
-
-    if swing_high and price > swing_high:
-        bos = "BULLISH BOS"
-
-        if label == "LH / LL":
-            choch = "BULLISH CHoCH"
-
-    elif swing_low and price < swing_low:
-        bos = "BEARISH BOS"
-
-        if label == "HH / HL":
-            choch = "BEARISH CHoCH"
-
-    return {
-        "label": label,
-        "bos": bos,
-        "choch": choch,
-        "high": swing_high,
-        "low": swing_low
+    result = {
+        "structure": "UNKNOWN",
+        "bos": "NONE",
+        "choch": "NONE"
     }
 
+    if len(highs) < 2 or len(lows) < 2:
+        return result
+
+    last_high = highs[-1][1]
+    previous_high = highs[-2][1]
+
+    last_low = lows[-1][1]
+    previous_low = lows[-2][1]
+
+    close = candles[-1]["close"]
+
+    if last_high < previous_high and last_low < previous_low:
+        result["structure"] = "LH / LL"
+
+    elif last_high > previous_high and last_low > previous_low:
+        result["structure"] = "HH / HL"
+
+    if close > last_high:
+        result["bos"] = "BULLISH"
+
+    elif close < last_low:
+        result["bos"] = "BEARISH"
+
+    return result
+
 
 # ==========================================
-# LIQUIDITY SWEEP
+# ICT: FVG
 # ==========================================
 
-def liquidity_sweep(candles, structure):
+def find_fvg(candles):
+    for i in range(len(candles)-1, max(1, len(candles)-20), -1):
+        first = candles[i-2]
+        third = candles[i]
 
-    c = candles[-1]
+        if first["high"] < third["low"]:
+            return (
+                f"BULLISH FVG "
+                f"{first['high']:.2f}-{third['low']:.2f}"
+            )
 
-    high = structure["high"]
-    low = structure["low"]
-
-    if high and c["high"] > high and c["close"] < high:
-        return "BEARISH SWEEP"
-
-    if low and c["low"] < low and c["close"] > low:
-        return "BULLISH SWEEP"
+        if first["low"] > third["high"]:
+            return (
+                f"BEARISH FVG "
+                f"{third['high']:.2f}-{first['low']:.2f}"
+            )
 
     return "NONE"
 
 
 # ==========================================
-# FAIR VALUE GAP
+# ICT: LIQUIDITY SWEEP
 # ==========================================
 
-def find_fvg(candles):
+def liquidity_sweep(candles):
+    recent = candles[-20:-1]
+    last = candles[-1]
 
-    for i in range(len(candles)-1, max(1, len(candles)-16), -1):
+    previous_high = max(c["high"] for c in recent)
+    previous_low = min(c["low"] for c in recent)
 
-        a = candles[i-2]
-        c = candles[i]
+    if last["high"] > previous_high and last["close"] < previous_high:
+        return "BUY-SIDE LIQUIDITY SWEPT"
 
-        if c["low"] > a["high"]:
-            return {
-                "type": "BULLISH FVG",
-                "low": a["high"],
-                "high": c["low"]
-            }
+    if last["low"] < previous_low and last["close"] > previous_low:
+        return "SELL-SIDE LIQUIDITY SWEPT"
 
-        if c["high"] < a["low"]:
-            return {
-                "type": "BEARISH FVG",
-                "low": c["high"],
-                "high": a["low"]
-            }
-
-    return None
+    return "NONE"
 
 
 # ==========================================
-# ORDER BLOCK
+# ICT: SIMPLE ORDER BLOCK
 # ==========================================
 
-def find_ob(candles, structure):
+def find_order_block(candles):
+    recent = candles[-15:]
 
-    bos = structure["bos"]
+    for i in range(len(recent)-2, 0, -1):
+        current = recent[i]
+        following = recent[i+1]
 
-    for i in range(len(candles)-2, max(-1, len(candles)-8), -1):
+        if (
+            current["close"] < current["open"]
+            and following["close"] > current["high"]
+        ):
+            return f"BULLISH OB {current['low']:.2f}-{current['high']:.2f}"
 
-        c = candles[i]
+        if (
+            current["close"] > current["open"]
+            and following["close"] < current["low"]
+        ):
+            return f"BEARISH OB {current['low']:.2f}-{current['high']:.2f}"
 
-        if bos == "BULLISH BOS" and c["close"] < c["open"]:
-            return {
-                "type": "BULLISH OB",
-                "low": c["low"],
-                "high": c["high"]
-            }
-
-        if bos == "BEARISH BOS" and c["close"] > c["open"]:
-            return {
-                "type": "BEARISH OB",
-                "low": c["low"],
-                "high": c["high"]
-            }
-
-    return None
+    return "NONE"
 
 
 # ==========================================
 # MSNR
 # ==========================================
 
-def msnr_levels(candles):
+def msnr(candles):
+    highs, lows = get_pivots(candles)
 
-    highs, lows = pivots(candles[-60:])
-    price = candles[-1]["close"]
+    support = min(c[1] for c in lows[-5:]) if lows else candles[-1]["low"]
+    resistance = max(c[1] for c in highs[-5:]) if highs else candles[-1]["high"]
 
-    supports = [x for x in lows if x < price]
-    resistances = [x for x in highs if x > price]
-
-    support = (
-        max(supports)
-        if supports
-        else min(x["low"] for x in candles[-20:])
-    )
-
-    resistance = (
-        min(resistances)
-        if resistances
-        else max(x["high"] for x in candles[-20:])
-    )
-
-    return support, resistance
-
-
-def msnr_signal(candles, support, resistance):
-
-    c = candles[-1]
-
-    body = max(abs(c["close"] - c["open"]), 0.000001)
-
-    lower_wick = min(c["open"], c["close"]) - c["low"]
-    upper_wick = c["high"] - max(c["open"], c["close"])
-
-    tolerance = max(
-        (resistance-support)*0.08,
-        c["close"]*0.0005
-    )
-
-    if (
-        abs(c["low"]-support) <= tolerance
-        and lower_wick >= body*1.3
-        and c["close"] > c["open"]
-    ):
-        return "BULLISH REJECTION"
-
-    if (
-        abs(c["high"]-resistance) <= tolerance
-        and upper_wick >= body*1.3
-        and c["close"] < c["open"]
-    ):
-        return "BEARISH REJECTION"
-
+    last = candles[-1]
     previous = candles[-2]
 
-    if previous["close"] <= resistance and c["close"] > resistance:
-        return "BULLISH BREAKOUT"
+    setup = "NONE"
 
-    if previous["close"] >= support and c["close"] < support:
-        return "BEARISH BREAKDOWN"
+    if last["close"] > resistance:
+        setup = "BREAKOUT BULLISH"
 
-    return "NONE"
+    elif last["close"] < support:
+        setup = "BREAKOUT BEARISH"
+
+    elif (
+        last["low"] < previous["low"]
+        and last["close"] > previous["low"]
+    ):
+        setup = "BULLISH REJECTION"
+
+    elif (
+        last["high"] > previous["high"]
+        and last["close"] < previous["high"]
+    ):
+        setup = "BEARISH REJECTION"
+
+    return support, resistance, setup
 
 
 # ==========================================
-# MASTER ANALYSIS
+# COMPLETE ANALYSIS
 # ==========================================
 
 def analyze():
+    market = {}
 
-    raw = {
-        tf: get_candles(tf, 100)
-        for tf in TIMEFRAMES
-    }
+    for name, interval in TIMEFRAMES.items():
+        candles = get_candles(interval)
 
-    # Abaikan candle terbaru yang mungkin masih berjalan.
-    data = {
-        tf: candles[:-1]
-        for tf, candles in raw.items()
-    }
+        market[name] = {
+            "candles": candles,
+            "trend": trend(candles)
+        }
 
-    trends = {
-        tf: get_trend(data[tf])
-        for tf in TIMEFRAMES
-    }
+    h4 = market["H4"]["trend"]
+    h1 = market["H1"]["trend"]
+    m15 = market["M15"]["trend"]
+    m5 = market["M5"]["trend"]
+    m1 = market["M1"]["trend"]
 
-    m5 = data["M5"]
+    candles = market["M5"]["candles"]
+    candles_m1 = market["M1"]["candles"]
 
-    structure = market_structure(m5)
-    sweep = liquidity_sweep(m5, structure)
-    fvg = find_fvg(m5)
-    ob = find_ob(m5, structure)
+    structure_data = structure(candles)
 
-    support, resistance = msnr_levels(m5)
-    msnr = msnr_signal(m5, support, resistance)
+    fvg = find_fvg(candles)
+    liquidity = liquidity_sweep(candles)
+    order_block = find_order_block(candles)
 
-    bull = 0
-    bear = 0
+    support, resistance, setup = msnr(candles)
 
-    weights = {
-        "H4": 20,
-        "H1": 20,
-        "M15": 15,
-        "M5": 10,
-        "M1": 5
-    }
+    price = candles[-1]["close"]
+    volatility = atr(candles)
 
-    for tf, weight in weights.items():
+    direction = "NONE"
 
-        if trends[tf] == "BULLISH":
-            bull += weight
-
-        elif trends[tf] == "BEARISH":
-            bear += weight
-
-    if structure["bos"] == "BULLISH BOS" or structure["choch"] == "BULLISH CHoCH":
-        bull += 12
-
-    if structure["bos"] == "BEARISH BOS" or structure["choch"] == "BEARISH CHoCH":
-        bear += 12
-
-    if sweep == "BULLISH SWEEP":
-        bull += 10
-
-    if sweep == "BEARISH SWEEP":
-        bear += 10
-
-    if fvg and fvg["type"] == "BULLISH FVG":
-        bull += 6
-
-    if fvg and fvg["type"] == "BEARISH FVG":
-        bear += 6
-
-    if ob and ob["type"] == "BULLISH OB":
-        bull += 5
-
-    if ob and ob["type"] == "BEARISH OB":
-        bear += 5
-
-    if msnr in ("BULLISH REJECTION", "BULLISH BREAKOUT"):
-        bull += 12
-
-    if msnr in ("BEARISH REJECTION", "BEARISH BREAKDOWN"):
-        bear += 12
-
-    bull_aligned = all(
-        trends[t] == "BULLISH"
-        for t in ("H4", "H1", "M15", "M5", "M1")
-    )
-
-    bear_aligned = all(
-        trends[t] == "BEARISH"
-        for t in ("H4", "H1", "M15", "M5", "M1")
-    )
-
-    bull_trigger = (
-        structure["bos"] == "BULLISH BOS"
-        or structure["choch"] == "BULLISH CHoCH"
-        or sweep == "BULLISH SWEEP"
-        or msnr in ("BULLISH REJECTION", "BULLISH BREAKOUT")
-    )
-
-    bear_trigger = (
-        structure["bos"] == "BEARISH BOS"
-        or structure["choch"] == "BEARISH CHoCH"
-        or sweep == "BEARISH SWEEP"
-        or msnr in ("BEARISH REJECTION", "BEARISH BREAKDOWN")
-    )
-
-    signal = "NO TRADE"
-    score = max(bull, bear)
-
-    direction = None
-
-    if bull_aligned and bull_trigger and bull >= MIN_CONFIDENCE:
-        signal = "BUY"
+    if h4 == "BULLISH" and h1 == "BULLISH":
         direction = "BUY"
-        score = bull
 
-    elif bear_aligned and bear_trigger and bear >= MIN_CONFIDENCE:
-        signal = "SELL"
+    elif h4 == "BEARISH" and h1 == "BEARISH":
         direction = "SELL"
-        score = bear
 
-    price = data["M1"][-1]["close"]
-    atr_value = atr(m5) or max(price*0.002, 0.1)
-
-    sl = None
-    tps = []
+    score = 0
 
     if direction == "BUY":
-
-        reference = min(
-            support,
-            structure["low"] or support
-        )
-
-        sl = min(
-            reference-atr_value*0.25,
-            price-atr_value
-        )
-
-        risk = price-sl
-
-        tps = [
-            price+risk,
-            price+2*risk,
-            price+3*risk
-        ]
+        score += 30 if m15 == "BULLISH" else 0
+        score += 20 if m5 == "BULLISH" else 0
+        score += 15 if m1 == "BULLISH" else 0
 
     elif direction == "SELL":
+        score += 30 if m15 == "BEARISH" else 0
+        score += 20 if m5 == "BEARISH" else 0
+        score += 15 if m1 == "BEARISH" else 0
 
-        reference = max(
-            resistance,
-            structure["high"] or resistance
-        )
+    if liquidity != "NONE":
+        score += 10
 
-        sl = max(
-            reference+atr_value*0.25,
-            price+atr_value
-        )
+    if "FVG" in fvg:
+        score += 10
 
-        risk = sl-price
+    if "OB" in order_block:
+        score += 10
 
-        tps = [
-            price-risk,
-            price-2*risk,
-            price-3*risk
-        ]
+    if setup != "NONE":
+        score += 5
 
-    return {
-        "trends": trends,
-        "structure": structure,
-        "sweep": sweep,
-        "fvg": fvg,
-        "ob": ob,
-        "support": support,
-        "resistance": resistance,
-        "msnr": msnr,
-        "price": price,
-        "signal": signal,
-        "score": min(100, score),
-        "sl": sl,
-        "tps": tps,
-        "time": data["M1"][-1]["time"]
-    }
+    signal = "NO TRADE"
 
+    # Sniper trigger harus searah bias dan ada konfirmasi.
+    m1_structure = structure(candles_m1)
 
-# ==========================================
-# REPORT
-# ==========================================
+    if (
+        direction == "BUY"
+        and score >= MIN_CONFIDENCE
+        and m1_structure["bos"] == "BULLISH"
+    ):
+        signal = "BUY"
 
-def number(x):
+    elif (
+        direction == "SELL"
+        and score >= MIN_CONFIDENCE
+        and m1_structure["bos"] == "BEARISH"
+    ):
+        signal = "SELL"
 
-    if x is None:
-        return "—"
+    entry = price
+    sl = tp1 = tp2 = tp3 = None
 
-    return f"{x:.2f}"
+    if signal == "BUY":
+        sl = entry - volatility * 1.5
+        tp1 = entry + volatility * 1.5
+        tp2 = entry + volatility * 2.5
+        tp3 = entry + volatility * 3.5
 
+    elif signal == "SELL":
+        sl = entry + volatility * 1.5
+        tp1 = entry - volatility * 1.5
+        tp2 = entry - volatility * 2.5
+        tp3 = entry - volatility * 3.5
 
-def make_report(r):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-    s = r["structure"]
-    f = r["fvg"]
-    ob = r["ob"]
-    t = r["trends"]
+    report = f"""
+🔥 MASTER CALL AI PRO V3.1
+INSTITUTIONAL + SNIPER SCALPING
 
-    lines = [
-        "🔥 MASTER CALL AI PRO V3",
-        f"MARKET: {SYMBOL}",
-        "STRATEGY: ICT + SMC + MSNR",
-        f"DATA UTC: {r['time']}",
-        "",
-        "MULTI TIMEFRAME",
-        f"H4: {t['H4']}",
-        f"H1: {t['H1']}",
-        f"M15: {t['M15']}",
-        f"M5: {t['M5']}",
-        f"M1: {t['M1']}",
-        "",
-        "ICT / SMC",
-        f"STRUCTURE: {s['label']}",
-        f"BOS: {s['bos']}",
-        f"CHoCH: {s['choch']}",
-        f"LIQUIDITY: {r['sweep']}",
-        "",
-        "FVG: " + (
-            f"{f['type']} {number(f['low'])}-{number(f['high'])}"
-            if f else "NONE"
-        ),
-        "ORDER BLOCK: " + (
-            f"{ob['type']} {number(ob['low'])}-{number(ob['high'])}"
-            if ob else "NONE"
-        ),
-        "",
-        "MSNR",
-        f"SUPPORT: {number(r['support'])}",
-        f"RESISTANCE: {number(r['resistance'])}",
-        f"SETUP: {r['msnr']}",
-        "",
-        f"PRICE: {number(r['price'])}",
-        f"SIGNAL: {r['signal']}",
-        f"RULE SCORE: {r['score']}/100"
-    ]
+MARKET: {SYMBOL}
+DATA UTC: {now}
 
-    if r["signal"] in ("BUY", "SELL"):
+MULTI TIMEFRAME
+H4: {h4}
+H1: {h1}
+M15: {m15}
+M5: {m5}
+M1: {m1}
 
-        lines.extend([
-            f"ENTRY: {number(r['price'])}",
-            f"STOP LOSS: {number(r['sl'])}",
-            f"TP1: {number(r['tps'][0])}",
-            f"TP2: {number(r['tps'][1])}",
-            f"TP3: {number(r['tps'][2])}"
-        ])
+ICT / SMC
+STRUCTURE: {structure_data['structure']}
+BOS: {structure_data['bos']}
+CHoCH: {structure_data['choch']}
+LIQUIDITY: {liquidity}
+
+FVG: {fvg}
+ORDER BLOCK: {order_block}
+
+MSNR
+SUPPORT: {support:.2f}
+RESISTANCE: {resistance:.2f}
+SETUP: {setup}
+
+SNIPER ENTRY
+PRICE: {price:.2f}
+SIGNAL: {signal}
+RULE SCORE: {score}/100
+"""
+
+    if signal in ("BUY", "SELL"):
+        report += f"""
+ENTRY: {entry:.2f}
+STOP LOSS: {sl:.2f}
+TP1: {tp1:.2f}
+TP2: {tp2:.2f}
+TP3: {tp3:.2f}
+"""
 
     else:
-        lines.append(
-            "ALASAN: Konfirmasi multi-timeframe dan setup belum lengkap."
-        )
+        report += "\nALASAN: Konfirmasi sniper entry belum lengkap.\n"
 
-    lines.extend([
-        "",
-        "Mode: SIGNAL ONLY / DEMO",
-        "Harga Twelve Data bukan Bid/Ask broker.",
-        "Rule Score bukan probabilitas profit.",
-        "Tidak ada eksekusi order MT5."
-    ])
+    report += """
+MODE: SIGNAL ONLY / DEMO
+Twelve Data bukan harga Bid/Ask broker.
+Rule Score bukan probabilitas profit.
+Tidak ada eksekusi order MT5.
+"""
 
-    return "\n".join(lines)
+    return report, signal, price
 
 
 # ==========================================
-# CANDLE COMMAND
+# TELEGRAM COMMANDS
 # ==========================================
 
-def candle_report(tf):
-
-    candles = get_candles(tf, 10)
-
-    lines = [
-        "MASTER CALL AI PRO",
-        f"CANDLE {SYMBOL} {tf}",
-        "========================"
-    ]
-
-    for c in candles[-5:]:
-
-        lines.extend([
-            "",
-            f"Waktu UTC: {c['time']}",
-            f"Open: {c['open']}",
-            f"High: {c['high']}",
-            f"Low: {c['low']}",
-            f"Close: {c['close']}"
-        ])
-
-    return "\n".join(lines)
-
-
-# ==========================================
-# TELEGRAM COMMAND
-# ==========================================
-
-def help_text():
-
-    return (
-        "🔥 MASTER CALL AI PRO V3\n\n"
-        "/start - Mulai bot\n"
-        "/status - Status bot\n"
-        "/analisa - Analisis ICT SMC MSNR\n"
-        "/candle M1 - Candle M1\n"
-        "/candle M5 - Candle M5\n"
-        "/candle M15 - Candle M15\n"
-        "/candle H1 - Candle H1\n"
-        "/candle H4 - Candle H4\n"
-        "/auto_on - Aktifkan analisis otomatis\n"
-        "/auto_off - Matikan analisis otomatis\n"
-        "/help - Bantuan"
-    )
-
-
-def handle_update(update):
-
+def handle_message(message):
     global AUTO_ENABLED
 
-    msg = update.get("message")
+    chat_id = str(message["chat"]["id"])
+    text = message.get("text", "").strip()
 
-    if not msg or "text" not in msg:
-        return
+    if text.startswith("/start"):
+        CHAT_IDS.add(chat_id)
 
-    chat = msg["chat"]["id"]
-    text_in = msg["text"].strip()
+        send_message(chat_id, """
+🔥 MASTER CALL AI PRO V3.1
 
-    parts = text_in.split()
-    command = parts[0].lower()
+Bot berhasil terhubung!
 
-    if command in ("/start", "/help"):
+Strategi:
+ICT + SMC + MSNR
+Institutional + Sniper Scalping
 
-        CHAT_IDS.add(chat)
-        send(chat, help_text())
-        return
+Perintah:
+/start
+/status
+/analisa
+/auto_on
+/auto_off
+""")
 
-    if command == "/status":
+    elif text.startswith("/status"):
+        send_message(chat_id, f"""
+MASTER CALL AI PRO V3.1
+STATUS: ONLINE
+MARKET: {SYMBOL}
+AUTO: {AUTO_ENABLED}
+MODE: SIGNAL ONLY / DEMO
+""")
 
-        send(
-            chat,
-            "🔥 MASTER CALL AI PRO V3\n"
-            "STATUS: ONLINE\n"
-            f"MARKET: {SYMBOL}\n"
-            "DATA: Twelve Data\n"
-            "TIMEFRAME: M1 M5 M15 H1 H4\n"
-            f"AUTO: {'ON' if AUTO_ENABLED else 'OFF'}\n"
-            "MODE: DEMO"
-        )
-        return
+    elif text.startswith("/analisa"):
+        try:
+            report, signal, price = analyze()
+            send_message(chat_id, report)
+        except Exception as error:
+            logging.exception("Analysis error")
+            send_message(chat_id, f"ANALISIS ERROR:\n{str(error)[:800]}")
 
-    if command == "/auto_on":
-
+    elif text.startswith("/auto_on"):
+        CHAT_IDS.add(chat_id)
         AUTO_ENABLED = True
-        CHAT_IDS.add(chat)
+        send_message(chat_id, "AUTO ANALYSIS AKTIF.")
 
-        send(chat, "✅ Auto Analysis aktif.")
-        return
-
-    if command == "/auto_off":
-
+    elif text.startswith("/auto_off"):
         AUTO_ENABLED = False
+        send_message(chat_id, "AUTO ANALYSIS DIMATIKAN.")
 
-        send(chat, "⏸️ Auto Analysis dimatikan.")
-        return
-
-    if command == "/analisa":
-
-        send(chat, "⏳ Menghitung analisis ICT + SMC + MSNR...")
-
-        try:
-            result = analyze()
-            send(chat, make_report(result))
-
-        except Exception as e:
-            log.exception("Analysis error")
-            send(chat, f"❌ Analisis gagal: {str(e)[:700]}")
-
-        return
-
-    if command == "/candle":
-
-        tf = parts[1].upper() if len(parts) > 1 else ""
-
-        try:
-            send(chat, candle_report(tf))
-
-        except Exception as e:
-            send(chat, f"❌ Candle error: {str(e)[:700]}")
-
-        return
-
-    send(chat, "Perintah tidak dikenal. Ketik /help.")
-
-
-# ==========================================
-# AUTO SIGNAL
-# ==========================================
-
-def auto_analysis():
-
-    if not AUTO_ENABLED or not CHAT_IDS:
-        return
-
-    try:
-
-        result = analyze()
-
-        signal = result["signal"]
-        score = result["score"]
-
-        for chat in list(CHAT_IDS):
-
-            if signal in ("BUY", "SELL"):
-
-                current = f"{signal}:{score//5}"
-
-                if LAST_ALERT.get(chat) != current:
-
-                    send(
-                        chat,
-                        "🚨 SINYAL BARU MASTER CALL AI PRO\n\n"
-                        + make_report(result)
-                    )
-
-                    LAST_ALERT[chat] = current
-
-            else:
-
-                LAST_ALERT[chat] = "NO TRADE"
-
-    except Exception:
-        log.exception("Auto analysis error")
+    else:
+        send_message(chat_id, "Perintah tidak dikenal. Ketik /start.")
 
 
 # ==========================================
@@ -848,48 +551,50 @@ def auto_analysis():
 # ==========================================
 
 def main():
+    global LAST_UPDATE_ID
 
-    global LAST_UPDATE
+    logging.info("MASTER CALL AI PRO V3.1 STARTED")
 
-    log.info("MASTER CALL AI PRO V3 STARTING")
+    telegram("deleteWebhook", {"drop_pending_updates": "false"})
 
-    me = telegram("getMe")
+    info = telegram("getMe")
+    logging.info("Bot connected: %s", info)
 
-    log.info("Connected: %s", me.get("username"))
-
-    telegram("deleteWebhook", {
-        "drop_pending_updates": "false"
-    })
-
-    next_auto = time.time() + 10
+    next_auto = time.time() + AUTO_INTERVAL
 
     while True:
-
         try:
-
             updates = telegram("getUpdates", {
-                "offset": LAST_UPDATE+1,
-                "timeout": 20,
-                "allowed_updates": json.dumps(["message"])
+                "offset": LAST_UPDATE_ID + 1,
+                "timeout": 20
             })
 
-            for update in updates:
+            for update in updates.get("result", []):
+                LAST_UPDATE_ID = update["update_id"]
 
-                LAST_UPDATE = max(
-                    LAST_UPDATE,
-                    update["update_id"]
-                )
+                if "message" in update:
+                    handle_message(update["message"])
 
-                handle_update(update)
+            if AUTO_ENABLED and time.time() >= next_auto:
+                for chat_id in list(CHAT_IDS):
+                    try:
+                        report, signal, price = analyze()
+
+                        if signal in ("BUY", "SELL"):
+                            state = f"{signal}_{round(price, 2)}"
+
+                            if LAST_SIGNAL.get(chat_id) != state:
+                                send_message(chat_id, report)
+                                LAST_SIGNAL[chat_id] = state
+
+                    except Exception:
+                        logging.exception("Auto analysis error")
+
+                next_auto = time.time() + AUTO_INTERVAL
 
         except Exception:
-            log.exception("Telegram polling error")
-            time.sleep(3)
-
-        if time.time() >= next_auto:
-
-            auto_analysis()
-            next_auto = time.time() + AUTO_INTERVAL
+            logging.exception("Main loop error")
+            time.sleep(5)
 
 
 if __name__ == "__main__":
