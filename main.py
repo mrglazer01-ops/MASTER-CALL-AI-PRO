@@ -9,7 +9,7 @@ import urllib.parse
 # =================================
 
 TOKEN = (
-    os.getenv("BOT_TOKEN")
+    os.getenv("9170799519:AAEqehUEvm79yz_CMDhdftWDU6BnsjAGHi4")
     or os.getenv("TELEGRAM_BOT_TOKEN")
     or os.getenv("TELEGRAM_TOKEN")
     or os.getenv("TOKEN")
