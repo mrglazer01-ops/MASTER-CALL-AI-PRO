@@ -197,8 +197,7 @@ def pesan_harga():
         data["harga"],
         data["status"].upper(),
         data["umur"],
-        data["waktu"]
-    )
+        data["waktu")
 
 
 # =====================================
@@ -206,36 +205,31 @@ def pesan_harga():
 # =====================================
 
 def pesan_analisa():
-
     try:
         data = ambil_harga()
 
-        harga = data["harga"]
-        status = data["status"].upper()
-
         pesan = (
             "MASTER CALL AI PRO\n"
-            "====================\n"
             "MARKET: XAUUSD\n"
             "HARGA SPOT: ${:.2f}\n"
-            "DATA: {}\n\n"
+            "DATA: {}\n"
             "CANDLE M1-H4: BELUM TERHUBUNG\n"
             "ICT SMC: BELUM DIAKTIFKAN\n"
-            "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
+            "FUNDAMENTAL: BELUM DIAKTIFKAN\n"
             "SIGNAL: NO TRADE\n"
             "ALASAN: Data candlestick belum tersedia."
-        ).format(harga, status)
+        ).format(
+            data["harga"],
+            data["status"].upper()
+        )
 
         return pesan
 
     except Exception as error:
-
         logging.exception("Analysis error")
-
         return "ANALISIS ERROR: {}".format(
             type(error).__name__
         )
-
 
 
 # =====================================
