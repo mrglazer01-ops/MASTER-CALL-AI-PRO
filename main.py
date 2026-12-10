@@ -7,7 +7,6 @@ import urllib.parse
 # =================================
 # MASTER CALL AI PRO
 # =================================
-
 TOKEN = (
     os.getenv("9170799519:AAEqehUEvm79yz_CMDhdftWDU6BnsjAGHi4")
     or os.getenv("TELEGRAM_BOT_TOKEN")
