@@ -142,7 +142,7 @@ def menu_utama():
 # STATUS BOT
 # =====================================
 
-def pesan_status():
+def proses_pesan(message):
 
     try:
         data = ambil_harga()
@@ -210,31 +210,32 @@ def pesan_analisa():
     try:
         data = ambil_harga()
 
-        return (
+        harga = data["harga"]
+        status = data["status"].upper()
+
+        pesan = (
             "MASTER CALL AI PRO\n"
-            "========================\n"
+            "====================\n"
             "MARKET: XAUUSD\n"
-            "HARGA SPOT: ${:,.2f}\n"
+            "HARGA SPOT: ${:.2f}\n"
             "DATA: {}\n\n"
-            "ANALYSIS STATUS:\n"
             "CANDLE M1-H4: BELUM TERHUBUNG\n"
-            "ICT/SMC: BELUM DIAKTIFKAN\n"
+            "ICT SMC: BELUM DIAKTIFKAN\n"
             "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
             "SIGNAL: NO TRADE\n"
             "ALASAN: Data candlestick belum tersedia."
-        ).format(
-            data["harga"],
-            data["status"].upper()
-        )
+        ).format(harga, status)
+
+        return pesan
 
     except Exception as error:
 
         logging.exception("Analysis error")
 
-        return (
-            "ANALISIS BELUM TERSEDIA\n"
-            "ERROR: {}"
-        ).format(type(error).__name__)
+        return "ANALISIS ERROR: {}".format(
+            type(error).__name__
+        )
+
 
 
 # =====================================
