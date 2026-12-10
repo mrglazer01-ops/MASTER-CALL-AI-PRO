@@ -242,22 +242,24 @@ def pesan_analisa():
     try:
 
         data = ambil_harga()
-
-        return (
-            "🔥 MASTER CALL AI PRO\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "MARKET: XAUUSD\n"
-            f"HARGA SPOT: ${data['harga']:,.2f}\n"
-            f"DATA: {data['status'].upper()}\n\n"
-            "ANALYSIS STATUS:\n"
-            "CANDLE M1-H4: BELUM TERHUBUNG\n"
-            "ICT/SMC: BELUM DIAKTIFKAN\n"
-            "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
-            "SIGNAL: NO TRADE\n\n"
-            "ALASAN:\n"
-            "Data candlestick dan konfirmasi "
-            "strategi belum tersedia."
-        )
+return (
+    "🔥 MASTER CALL AI PRO\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "MARKET: XAUUSD\n"
+    "HARGA SPOT: ${:,.2f}\n"
+    "DATA: {}\n\n"
+    "ANALYSIS STATUS:\n"
+    "CANDLE M1-H4: BELUM TERHUBUNG\n"
+    "ICT/SMC: BELUM DIAKTIFKAN\n"
+    "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
+    "SIGNAL: NO TRADE\n\n"
+    "ALASAN:\n"
+    "Data candlestick dan konfirmasi "
+    "strategi belum tersedia."
+).format(
+    data["harga"],
+    data["status"].upper()
+)
 
     except Exception as error:
 
