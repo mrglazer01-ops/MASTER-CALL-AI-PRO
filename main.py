@@ -5,7 +5,7 @@ import urllib.request
 import urllib.parse
 
 TOKEN = (
-    os.getenv("9170799519:AAEUlG7ldwvvCI1a8sJeKp7ZKbs2UEj6MM0")
+    os.getenv("9170799519:AAHLRWfWJnA7aEQBilmsc2kQ0JOG86pCF7M")
     or os.getenv("TELEGRAM_BOT_TOKEN")
     or os.getenv("TELEGRAM_TOKEN")
     or os.getenv("TOKEN")
