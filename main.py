@@ -4,10 +4,12 @@ import time
 import urllib.request
 import urllib.parse
 
-TOKEN = os.getenv("9170799519:AAEUlG7ldwvvCI1a8sJeKp7ZKbs2UEj6MM0")
-
-if not TOKEN:
-    raise RuntimeError("BOT_TOKEN belum diatur!")
+TOKEN = (
+    os.getenv("9170799519:AAEUlG7ldwvvCI1a8sJeKp7ZKbs2UEj6MM0")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
+)
 
 API = f"https://api.telegram.org/bot{TOKEN}/"
 
