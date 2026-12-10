@@ -7,7 +7,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # =========================================================
-# MASTER CALL AI PRO V4.3 - ANALYSIS + DEMO PAPER ORDERS
+# MASTER CALL AI PRO V4.4 - STRICT DEMO ENTRY GUARD
 # No real MT5 execution. REAL mode remains locked.
 # =========================================================
 
@@ -517,7 +517,7 @@ def analyze():
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     report = f"""
-🔥 MASTER CALL AI PRO V4.3
+🔥 MASTER CALL AI PRO V4.4
 
 MARKET: {SYMBOL}
 DATA: Twelve Data
@@ -581,7 +581,7 @@ TP3: {plan_tp3:.2f}
 TUNGGU KONFIRMASI FINAL SIGNAL.
 """
 
-    if pending_entry is not None:
+    if signal in ("CONFIRMED BUY", "CONFIRMED SELL") and pending_entry is not None:
         report += f"""
 SNIPER PENDING PLAN (SIMULASI DEMO)
 TYPE: {pending_type}
@@ -603,6 +603,7 @@ Rule Score bukan probabilitas profit atau jaminan akurasi.
 BOS/CHoCH/FVG/OB adalah deteksi heuristik, wajib diverifikasi.
 MT5 Vantage: BELUM TERHUBUNG.
 REAL EXECUTION: TERKUNCI.
+V4.4 ENTRY GUARD: NO TRADE/PREPARE DITOLAK; MARKET ORDER MANUAL NONAKTIF.
 """
     return {
         "report": report,
@@ -644,52 +645,26 @@ def count_open_orders():
     )
 
 
-def create_order(side, order_type, price, volatility):
-    global NEXT_TICKET
-
+def create_order(side, order_type, result):
+    """Manual pending paper order; requires matching final signal and valid plan."""
     if TRADING_MODE != "DEMO":
         return "REAL MODE BELUM TERSEDIA."
+    expected = "CONFIRMED BUY" if side == "BUY" else "CONFIRMED SELL"
+    if result.get("signal") != expected:
+        return f"ORDER DITOLAK: FINAL SIGNAL harus {expected}. Saat ini: {result.get('signal', 'UNKNOWN')}."
+    if order_type != side + " STOP":
+        return "ORDER DITOLAK: V4.4 hanya mengizinkan pending STOP yang sesuai arah final signal."
     if count_open_orders() >= MAX_OPEN_POSITIONS:
         return "Batas order aktif DEMO tercapai (termasuk pending)."
-    if volatility <= 0:
-        return "ATR tidak valid; order tidak dibuat."
-
-    entry = price
-    if order_type == "BUY STOP":
-        entry = price + volatility * 0.5
-    elif order_type == "SELL STOP":
-        entry = price - volatility * 0.5
-
-    if side == "BUY":
-        sl, tp = entry - volatility * 1.5, entry + volatility * 2.5
-    else:
-        sl, tp = entry + volatility * 1.5, entry - volatility * 2.5
-
-    status = "PENDING" if "STOP" in order_type else "OPEN"
-    order = {
-        "ticket": NEXT_TICKET,
-        "side": side,
-        "type": order_type,
-        "entry": entry,
-        "sl": sl,
-        "tp": tp,
-        "lot": MAX_LOT,
-        "status": status
-    }
-    PAPER_ORDERS.append(order)
-    NEXT_TICKET += 1
-
-    return (
-        "DEMO PAPER ORDER DIBUAT\n"
-        f"TICKET: {order['ticket']}\n"
-        f"TYPE: {order_type}\n"
-        f"LOT: {MAX_LOT}\n"
-        f"ENTRY: {entry:.2f}\n"
-        f"SL: {sl:.2f}\n"
-        f"TP: {tp:.2f}\n"
-        f"STATUS: {status}\n\n"
-        "SIMULASI INTERNAL - TIDAK DIKIRIM KE MT5/BROKER."
-    )
+    keys = ("pending_entry", "pending_sl", "pending_tp1", "pending_tp2", "pending_tp3")
+    if any(result.get(key) is None for key in keys):
+        return "ORDER DITOLAK: Entry/SL/TP belum lengkap."
+    entry, sl, tp = result["pending_entry"], result["pending_sl"], result["pending_tp2"]
+    if side == "BUY" and not (sl < entry < tp):
+        return "ORDER DITOLAK: Struktur harga BUY tidak valid."
+    if side == "SELL" and not (tp < entry < sl):
+        return "ORDER DITOLAK: Struktur harga SELL tidak valid."
+    return create_sniper_pending(result)
 
 
 def create_sniper_pending(result):
@@ -701,10 +676,16 @@ def create_sniper_pending(result):
         return "TIDAK ADA FINAL SIGNAL. Pending sniper tidak dibuat."
     if count_open_orders() >= MAX_OPEN_POSITIONS:
         return "Batas order aktif DEMO tercapai."
-    if result.get("pending_entry") is None:
-        return "Harga pending tidak valid."
+    required = ("pending_entry", "pending_sl", "pending_tp1", "pending_tp2", "pending_tp3")
+    if any(result.get(key) is None for key in required):
+        return "Entry/SL/TP tidak lengkap; pending tidak dibuat."
 
     side = "BUY" if result["signal"] == "CONFIRMED BUY" else "SELL"
+    entry, sl, tp = result["pending_entry"], result["pending_sl"], result["pending_tp2"]
+    if side == "BUY" and not (sl < entry < tp):
+        return "Level BUY tidak valid; pending tidak dibuat."
+    if side == "SELL" and not (tp < entry < sl):
+        return "Level SELL tidak valid; pending tidak dibuat."
     order_type = side + " STOP"
     order = {
         "ticket": NEXT_TICKET,
@@ -768,6 +749,16 @@ def update_paper_orders(candle):
     return events
 
 
+def cancel_pending_orders(reason="Sinyal tidak lagi valid"):
+    count = 0
+    for order in PAPER_ORDERS:
+        if order["status"] == "PENDING":
+            order["status"] = "CANCELLED"
+            order["cancel_reason"] = reason
+            count += 1
+    return count
+
+
 def cancel_all():
     count = 0
     for order in PAPER_ORDERS:
@@ -780,7 +771,7 @@ def cancel_all():
 def order_report():
     if not PAPER_ORDERS:
         return "BELUM ADA ORDER DEMO."
-    lines = ["MASTER CALL AI PRO V4.3 - PAPER ORDER LIST"]
+    lines = ["MASTER CALL AI PRO V4.4 - PAPER ORDER LIST"]
     for order in PAPER_ORDERS[-15:]:
         lines.append(
             f"#{order['ticket']} | {order['type']} | "
@@ -803,7 +794,7 @@ def handle_message(message):
 
     if command == "/start":
         send_message(chat_id, """
-🔥 MASTER CALL AI PRO V4.3
+🔥 MASTER CALL AI PRO V4.4
 
 BOT ONLINE
 Mode awal: DEMO
@@ -812,7 +803,7 @@ MT5 Vantage: BELUM TERHUBUNG
 REAL EXECUTION: TERKUNCI
 
 Gunakan ANALISA untuk menguji data pasar.
-AUTO SNIPER membuat pending BUY STOP/SELL STOP hanya setelah FINAL SIGNAL terkonfirmasi. Semua order hanya simulasi internal DEMO.
+V4.4: NO TRADE/PREPARE tidak boleh membuat order. Pending hanya setelah FINAL SIGNAL searah dan level valid. Semua order simulasi internal DEMO.
 """)
 
     elif command in ("/analisa", "📊 ANALISA"):
@@ -825,7 +816,7 @@ AUTO SNIPER membuat pending BUY STOP/SELL STOP hanya setelah FINAL SIGNAL terkon
 
     elif command in ("/status", "📋 STATUS"):
         send_message(chat_id, f"""
-MASTER CALL AI PRO V4.3
+MASTER CALL AI PRO V4.4
 BOT: ONLINE
 MARKET: {SYMBOL}
 MODE: {TRADING_MODE}
@@ -845,7 +836,7 @@ REAL EXECUTION: LOCKED
 
     elif command in ("🟢 AUTO ON", "🎯 SNIPER AUTO ON", "/auto_on"):
         AUTO_TRADING = True
-        send_message(chat_id, "AUTO SNIPER DEMO AKTIF. Pending BUY STOP/SELL STOP hanya dibuat setelah FINAL SIGNAL terkonfirmasi. BUKAN order broker.")
+        send_message(chat_id, "AUTO SNIPER DEMO AKTIF. V4.4 hanya membuat pending setelah FINAL SIGNAL searah dan level Entry/SL/TP valid. BUKAN order broker.")
 
     elif command in ("⛔ AUTO OFF", "/auto_off"):
         AUTO_TRADING = False
@@ -855,14 +846,12 @@ REAL EXECUTION: LOCKED
                      "🔵 BUY STOP", "/buystop", "🔴 SELL STOP", "/sellstop"):
         try:
             result = analyze()
-            if command in ("🟦 BUY MARKET", "/buy"):
-                order = create_order("BUY", "BUY MARKET", result["price"], result["atr"])
-            elif command in ("🟥 SELL MARKET", "/sell"):
-                order = create_order("SELL", "SELL MARKET", result["price"], result["atr"])
+            if command in ("🟦 BUY MARKET", "/buy", "🟥 SELL MARKET", "/sell"):
+                order = "ORDER MARKET DINONAKTIFKAN di V4.4. Gunakan BUY STOP/SELL STOP setelah FINAL SIGNAL terkonfirmasi."
             elif command in ("🔵 BUY STOP", "/buystop"):
-                order = create_order("BUY", "BUY STOP", result["price"], result["atr"])
+                order = create_order("BUY", "BUY STOP", result)
             else:
-                order = create_order("SELL", "SELL STOP", result["price"], result["atr"])
+                order = create_order("SELL", "SELL STOP", result)
             send_message(chat_id, order)
         except Exception as error:
             send_message(chat_id, "ORDER ERROR: " + str(error)[:400])
@@ -886,7 +875,7 @@ REAL EXECUTION: LOCKED
 def main():
     global LAST_UPDATE_ID, LAST_AUTO_SIGNAL
 
-    logging.info("MASTER CALL AI PRO V4.3 STARTED")
+    logging.info("MASTER CALL AI PRO V4.4 STARTED")
     telegram("deleteWebhook", {"drop_pending_updates": "false"})
     telegram("getMe")
 
@@ -917,6 +906,16 @@ def main():
                             LAST_ALERT["state"] = state
 
                         signal = result["signal"]
+                        # Pending dibatalkan bila final signal hilang atau berbalik arah.
+                        active_pending_side = next((o["side"] for o in PAPER_ORDERS if o["status"] == "PENDING"), None)
+                        valid_side = "BUY" if signal == "CONFIRMED BUY" else "SELL" if signal == "CONFIRMED SELL" else None
+                        if active_pending_side and valid_side != active_pending_side:
+                            cancelled = cancel_pending_orders("Final signal hilang/berbalik")
+                            if cancelled:
+                                for chat_id in list(CHAT_IDS):
+                                    send_message(chat_id, f"V4.4 SAFETY: {cancelled} pending DEMO dibatalkan kerana final signal tidak lagi searah.")
+                            LAST_AUTO_SIGNAL = None
+
                         if (
                             AUTO_TRADING
                             and TRADING_MODE == "DEMO"
