@@ -1,24 +1,23 @@
 import os
 import json
 import time
+import logging
 import urllib.request
 import urllib.parse
 import urllib.error
-import logging
 
-# ==========================================
+# =====================================
 # MASTER CALL AI PRO
-# XAUUSD TELEGRAM BOT
-# ==========================================
+# =====================================
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s %(levelname)s %(message)s"
 )
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
+# =====================================
+# TOKEN TELEGRAM
+# =====================================
 
 TOKEN = (
     os.getenv("BOT_TOKEN")
@@ -28,47 +27,35 @@ TOKEN = (
 )
 
 if not TOKEN:
-    raise RuntimeError(
-        "BOT_TOKEN belum diatur di Environment Variables!"
-    )
+    raise RuntimeError("BOT_TOKEN belum diatur!")
 
-TG_API = f"https://api.telegram.org/bot{TOKEN}/"
+TG_API = "https://api.telegram.org/bot" + TOKEN + "/"
 
 GOLD_API = "https://xaus.com/api/v1/spot?compact=1"
 
 
-# ==========================================
+# =====================================
 # HTTP REQUEST
-# ==========================================
+# =====================================
 
 def get_json(url, timeout=20):
 
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": "MasterCallAIPro/1.0"
-        }
+        headers={"User-Agent": "MasterCallAIPro/1.0"}
     )
 
-    with urllib.request.urlopen(
-        req,
-        timeout=timeout
-    ) as response:
-
-        return json.loads(
-            response.read().decode("utf-8")
-        )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 
-# ==========================================
+# =====================================
 # TELEGRAM API
-# ==========================================
+# =====================================
 
 def telegram(method, data=None):
 
-    payload = urllib.parse.urlencode(
-        data or {}
-    ).encode()
+    payload = urllib.parse.urlencode(data or {}).encode()
 
     req = urllib.request.Request(
         TG_API + method,
@@ -76,126 +63,102 @@ def telegram(method, data=None):
     )
 
     try:
-        with urllib.request.urlopen(
-            req,
-            timeout=40
-        ) as response:
-
-            result = json.loads(
-                response.read().decode("utf-8")
-            )
+        with urllib.request.urlopen(req, timeout=40) as response:
+            result = json.loads(response.read().decode("utf-8"))
 
     except urllib.error.HTTPError as error:
-
-        detail = error.read().decode(
-            "utf-8",
-            errors="replace"
-        )
-
-        raise RuntimeError(
-            f"Telegram HTTP {error.code}: {detail}"
-        )
+        detail = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError("Telegram HTTP {}: {}".format(error.code, detail))
 
     if not result.get("ok"):
-        raise RuntimeError(
-            result.get("description", "Telegram API error")
-        )
+        raise RuntimeError(result.get("description", "Telegram error"))
 
     return result
 
 
-# ==========================================
-# SEND MESSAGE
-# ==========================================
+# =====================================
+# KIRIM PESAN
+# =====================================
 
 def kirim(chat_id, pesan):
 
-    telegram(
-        "sendMessage",
-        {
-            "chat_id": chat_id,
-            "text": pesan
-        }
-    )
+    telegram("sendMessage", {
+        "chat_id": chat_id,
+        "text": pesan
+    })
 
 
-# ==========================================
-# GOLD PRICE
-# ==========================================
+# =====================================
+# AMBIL HARGA GOLD
+# =====================================
 
 def ambil_harga():
 
     data = get_json(GOLD_API)
 
     harga = data.get("spot_usd_oz")
-
     state = data.get("data_state", {})
 
-    status = state.get(
-        "status",
-        "unknown"
-    )
-
     if harga is None:
-        raise ValueError(
-            "Harga GOLD tidak tersedia"
-        )
+        raise ValueError("Harga GOLD tidak ditemukan")
 
-    if status != "fresh" or data.get("stale") is True:
-        raise ValueError(
-            "Data GOLD sudah tidak fresh"
-        )
+    if state.get("status") != "fresh":
+        raise ValueError("Data GOLD tidak fresh")
+
+    if data.get("stale") is True:
+        raise ValueError("Data GOLD sudah lama")
 
     return {
         "harga": float(harga),
-        "status": status,
+        "status": state.get("status"),
         "waktu": state.get("as_of", "-"),
         "umur": state.get("age_seconds", "-")
     }
 
 
-# ==========================================
-# START MENU
-# ==========================================
+# =====================================
+# MENU UTAMA
+# =====================================
 
 def menu_utama():
 
     return (
-        "🔥 MASTER CALL AI PRO\n"
-        "ADVANCED XAUUSD SYSTEM\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
+        "MASTER CALL AI PRO\n"
+        "========================\n\n"
         "STATUS: ONLINE\n"
         "MARKET: XAUUSD\n"
         "MODE: DEMO\n\n"
-        "DAFTAR PERINTAH:\n\n"
+        "DAFTAR PERINTAH:\n"
         "/start - Menu utama\n"
-        "/help - Bantuan\n"
-        "/status - Status sistem\n"
-        "/harga - Harga GOLD terbaru\n"
-        "/analisa - Analisis XAUUSD\n\n"
+        "/status - Status bot\n"
+        "/harga - Harga GOLD\n"
+        "/analisa - Analisis XAUUSD\n"
+        "/help - Bantuan\n\n"
         "AI ANALYSIS: DALAM PENGEMBANGAN"
     )
 
 
-# ==========================================
-# STATUS SYSTEM
-# ==========================================
+# =====================================
+# STATUS BOT
+# =====================================
 
 def pesan_status():
 
     try:
-
         data = ambil_harga()
 
         return (
-            "🔥 MASTER CALL AI PRO\n"
-            "━━━━━━━━━━━━━━━━━━\n"
+            "MASTER CALL AI PRO\n"
+            "========================\n"
             "BOT: ONLINE\n"
             "TELEGRAM: CONNECTED\n"
             "GOLD API: CONNECTED\n"
-            f"DATA: {data['status'].upper()}\n"
-            f"HARGA: ${data['harga']:,.2f}\n\n"
+            "DATA: {}\n"
+            "HARGA: ${:,.2f}\n"
             "AI ANALYSIS: BELUM AKTIF"
+        ).format(
+            data["status"].upper(),
+            data["harga"]
         )
 
     except Exception as error:
@@ -206,60 +169,63 @@ def pesan_status():
             "MASTER CALL AI PRO\n"
             "BOT: ONLINE\n"
             "GOLD API: ERROR\n"
-            f"ERROR: {type(error).__name__}"
-        )
+            "ERROR: {}"
+        ).format(type(error).__name__)
 
 
-# ==========================================
-# GOLD PRICE MESSAGE
-# ==========================================
+# =====================================
+# HARGA GOLD
+# =====================================
 
 def pesan_harga():
 
     data = ambil_harga()
 
     return (
-        "🔥 MASTER CALL AI PRO\n"
-        "━━━━━━━━━━━━━━━━━━\n"
+        "MASTER CALL AI PRO\n"
+        "========================\n"
         "MARKET: XAUUSD\n"
-        "SOURCE: XAUS GOLD API\n\n"
-        f"HARGA GOLD: ${data['harga']:,.2f}\n"
-        f"STATUS DATA: {data['status'].upper()}\n"
-        f"UMUR DATA: {data['umur']} detik\n"
-        f"WAKTU: {data['waktu']}\n\n"
+        "SOURCE: XAUS API\n\n"
+        "HARGA GOLD: ${:,.2f}\n"
+        "STATUS: {}\n"
+        "UMUR DATA: {} detik\n"
+        "WAKTU: {}\n\n"
         "CATATAN:\n"
-        "Ini harga referensi spot GOLD.\n"
+        "Harga ini referensi spot GOLD.\n"
         "Bukan harga Bid/Ask broker MT5."
+    ).format(
+        data["harga"],
+        data["status"].upper(),
+        data["umur"],
+        data["waktu"]
     )
 
 
-# ==========================================
-# XAUUSD ANALYSIS
-# ==========================================
+# =====================================
+# ANALISIS XAUUSD
+# =====================================
 
 def pesan_analisa():
 
     try:
-
         data = ambil_harga()
-return (
-    "🔥 MASTER CALL AI PRO\n"
-    "━━━━━━━━━━━━━━━━━━\n"
-    "MARKET: XAUUSD\n"
-    "HARGA SPOT: ${:,.2f}\n"
-    "DATA: {}\n\n"
-    "ANALYSIS STATUS:\n"
-    "CANDLE M1-H4: BELUM TERHUBUNG\n"
-    "ICT/SMC: BELUM DIAKTIFKAN\n"
-    "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
-    "SIGNAL: NO TRADE\n\n"
-    "ALASAN:\n"
-    "Data candlestick dan konfirmasi "
-    "strategi belum tersedia."
-).format(
-    data["harga"],
-    data["status"].upper()
-)
+
+        return (
+            "MASTER CALL AI PRO\n"
+            "========================\n"
+            "MARKET: XAUUSD\n"
+            "HARGA SPOT: ${:,.2f}\n"
+            "DATA: {}\n\n"
+            "ANALYSIS STATUS:\n"
+            "CANDLE M1-H4: BELUM TERHUBUNG\n"
+            "ICT/SMC: BELUM DIAKTIFKAN\n"
+            "FUNDAMENTAL: BELUM DIAKTIFKAN\n\n"
+            "SIGNAL: NO TRADE\n"
+            "ALASAN: Data candlestick belum tersedia."
+        ).format(
+            data["harga"],
+            data["status"].upper()
+        )
 
     except Exception as error:
 
@@ -267,50 +233,34 @@ return (
 
         return (
             "ANALISIS BELUM TERSEDIA\n"
-            f"ERROR: {type(error).__name__}"
-        )
+            "ERROR: {}"
+        ).format(type(error).__name__)
 
 
-# ==========================================
-# PROCESS TELEGRAM MESSAGE
-# ==========================================
+# =====================================
+# PROSES PESAN TELEGRAM
+# =====================================
 
 def proses_pesan(message):
 
     chat_id = message["chat"]["id"]
 
-    teks = message.get(
-        "text",
-        ""
-    ).strip().lower()
+    teks = message.get("text", "").strip().lower()
 
-    logging.info(
-        "Pesan diterima: %s",
-        teks
-    )
+    logging.info("Pesan masuk: %s", teks)
 
     if teks in ["/start", "/help"]:
 
-        kirim(
-            chat_id,
-            menu_utama()
-        )
+        kirim(chat_id, menu_utama())
 
     elif teks == "/status":
 
-        kirim(
-            chat_id,
-            pesan_status()
-        )
+        kirim(chat_id, pesan_status())
 
     elif teks == "/harga":
 
         try:
-
-            kirim(
-                chat_id,
-                pesan_harga()
-            )
+            kirim(chat_id, pesan_harga())
 
         except Exception as error:
 
@@ -319,72 +269,54 @@ def proses_pesan(message):
             kirim(
                 chat_id,
                 "GAGAL MENGAMBIL HARGA GOLD.\n"
-                f"ERROR: {type(error).__name__}"
+                "ERROR: {}".format(type(error).__name__)
             )
 
     elif teks == "/analisa":
 
-        kirim(
-            chat_id,
-            pesan_analisa()
-        )
+        kirim(chat_id, pesan_analisa())
 
     else:
 
         kirim(
             chat_id,
-            "Perintah tidak dikenal.\n\n"
+            "Perintah tidak dikenal.\n"
             "Ketik /start untuk melihat menu."
         )
 
 
-# ==========================================
+# =====================================
 # MAIN POLLING
-# ==========================================
+# =====================================
 
 def main():
 
-    logging.info(
-        "MASTER CALL AI PRO STARTING..."
-    )
+    logging.info("MASTER CALL AI PRO STARTING")
 
-    # Pastikan token valid dan bot dapat diakses.
-    bot_info = telegram("getMe")
+    bot = telegram("getMe")
 
-    logging.info(
-        "BOT CONNECTED: @%s",
-        bot_info["result"]["username"]
-    )
+    username = bot["result"]["username"]
 
-    # Aktifkan polling, hapus webhook lama.
-    telegram(
-        "deleteWebhook",
-        {
-            "drop_pending_updates": "false"
-        }
-    )
+    logging.info("BOT CONNECTED: @%s", username)
+
+    telegram("deleteWebhook", {
+        "drop_pending_updates": "false"
+    })
 
     offset = None
 
-    logging.info(
-        "TELEGRAM POLLING ACTIVE"
-    )
+    logging.info("TELEGRAM POLLING ACTIVE")
 
     while True:
 
         try:
 
-            params = {
-                "timeout": 25
-            }
+            params = {"timeout": 25}
 
             if offset is not None:
                 params["offset"] = offset
 
-            result = telegram(
-                "getUpdates",
-                params
-            )
+            result = telegram("getUpdates", params)
 
             for update in result.get("result", []):
 
@@ -393,29 +325,21 @@ def main():
                 if "message" in update:
 
                     try:
-
-                        proses_pesan(
-                            update["message"]
-                        )
+                        proses_pesan(update["message"])
 
                     except Exception:
-
-                        logging.exception(
-                            "Message processing error"
-                        )
+                        logging.exception("Message error")
 
         except Exception:
 
-            logging.exception(
-                "Polling connection error"
-            )
+            logging.exception("Polling error")
 
             time.sleep(5)
 
 
-# ==========================================
-# RUN APPLICATION
-# ==========================================
+# =====================================
+# START BOT
+# =====================================
 
 if __name__ == "__main__":
     main()
