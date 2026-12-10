@@ -7,7 +7,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # =========================================================
-# MASTER CALL AI PRO V4.1 - ANALYSIS + DEMO PAPER ORDERS
+# MASTER CALL AI PRO V4.2 - ANALYSIS + DEMO PAPER ORDERS
 # No real MT5 execution. REAL mode remains locked.
 # =========================================================
 
@@ -92,7 +92,7 @@ def request_json(url, params=None):
         url += "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "MasterCallAIPro/4.1"}
+        headers={"User-Agent": "MasterCallAIPro/4.2"}
     )
     with urllib.request.urlopen(req, timeout=25) as response:
         return json.loads(response.read().decode())
@@ -359,6 +359,7 @@ def analyze():
     c1 = market["M1"]["candles"]
     volatility = atr(c5)
     price = c5[-1]["close"]
+    paper_events = update_paper_orders(c5[-1])
 
     structure5 = get_structure(c5)
     structure1 = get_structure(c1)
@@ -413,15 +414,22 @@ def analyze():
         direction != "NONE"
         and m15 == direction
         and m5 == direction
-        and m1 == direction
+        and m1 in (direction, "SIDEWAYS")
         and not opposite_h4
     )
-    bos_confirmed = (
+    # Trigger harus berupa BOS/CHoCH terkonfirmasi atau retest MSNR.
+    structure_confirmed = (
         structure5["bos"] == direction
         or structure1["bos"] == direction
+        or structure5["choch"] == direction
+        or structure1["choch"] == direction
+    )
+    retest_confirmed = (
+        (direction == "BULLISH" and retest == "BULLISH BREAKOUT + RETEST")
+        or (direction == "BEARISH" and retest == "BEARISH BREAKOUT + RETEST")
     )
 
-    if aligned and bos_confirmed and score >= MIN_CONFIDENCE:
+    if aligned and (structure_confirmed or retest_confirmed) and score >= MIN_CONFIDENCE:
         signal = "CONFIRMED BUY" if direction == "BULLISH" else "CONFIRMED SELL"
 
     entry = price
@@ -437,6 +445,19 @@ def analyze():
         tp2 = entry - volatility * 2.5
         tp3 = entry - volatility * 3.5
 
+    plan_entry = price
+    plan_sl = plan_tp1 = plan_tp2 = plan_tp3 = None
+    if direction == "BULLISH" and warning == "PREPARE BUY" and volatility > 0:
+        plan_sl = plan_entry - volatility * 1.5
+        plan_tp1 = plan_entry + volatility * 1.5
+        plan_tp2 = plan_entry + volatility * 2.5
+        plan_tp3 = plan_entry + volatility * 3.5
+    elif direction == "BEARISH" and warning == "PREPARE SELL" and volatility > 0:
+        plan_sl = plan_entry + volatility * 1.5
+        plan_tp1 = plan_entry - volatility * 1.5
+        plan_tp2 = plan_entry - volatility * 2.5
+        plan_tp3 = plan_entry - volatility * 3.5
+
     def zone_text(zone):
         if not zone:
             return "NONE"
@@ -444,7 +465,7 @@ def analyze():
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     report = f"""
-🔥 MASTER CALL AI PRO V4.1
+🔥 MASTER CALL AI PRO V4.2
 
 MARKET: {SYMBOL}
 DATA: Twelve Data
@@ -494,6 +515,21 @@ TP2: {tp2:.2f}
 TP3: {tp3:.2f}
 """
 
+    if warning != "NO WARNING" and plan_sl is not None:
+        report += f"""
+EARLY PLAN (INDIKATIF - BUKAN SINYAL ENTRY)
+ARAH: {direction}
+REFERENSI ENTRY: {plan_entry:.2f}
+SL: {plan_sl:.2f}
+TP1: {plan_tp1:.2f}
+TP2: {plan_tp2:.2f}
+TP3: {plan_tp3:.2f}
+TUNGGU KONFIRMASI FINAL SIGNAL.
+"""
+
+    if paper_events:
+        report += "\nPAPER ORDER UPDATE:\n" + "\n".join(paper_events) + "\n"
+
     report += """
 MODE: DEMO / SIGNAL ONLY
 Twelve Data bukan harga Bid/Ask broker Vantage.
@@ -515,7 +551,13 @@ REAL EXECUTION: TERKUNCI.
         "tp1": tp1,
         "tp2": tp2,
         "tp3": tp3,
-        "score": score
+        "score": score,
+        "paper_events": paper_events,
+        "plan_entry": plan_entry,
+        "plan_sl": plan_sl,
+        "plan_tp1": plan_tp1,
+        "plan_tp2": plan_tp2,
+        "plan_tp3": plan_tp3
     }
 
 
@@ -576,6 +618,43 @@ def create_order(side, order_type, price, volatility):
     )
 
 
+def update_paper_orders(candle):
+    """Simulasi aktivasi pending dan SL/TP berdasarkan candle M5; bukan broker."""
+    events = []
+    high = candle["high"]
+    low = candle["low"]
+
+    for order in PAPER_ORDERS:
+        if order["status"] == "PENDING":
+            triggered = (
+                order["side"] == "BUY" and high >= order["entry"]
+            ) or (
+                order["side"] == "SELL" and low <= order["entry"]
+            )
+            if triggered:
+                order["status"] = "OPEN"
+                order["activated_at"] = candle.get("time", "")
+                events.append(f"PENDING #{order['ticket']} AKTIF sebagai OPEN")
+                # Jangan evaluasi SL/TP pada candle aktivasi yang sama.
+                continue
+
+        if order["status"] == "OPEN":
+            hit_sl = low <= order["sl"] if order["side"] == "BUY" else high >= order["sl"]
+            hit_tp = high >= order["tp"] if order["side"] == "BUY" else low <= order["tp"]
+
+            if hit_sl and hit_tp:
+                order["status"] = "REVIEW"
+                events.append(f"ORDER #{order['ticket']} REVIEW: SL dan TP tersentuh dalam candle yang sama")
+            elif hit_sl:
+                order["status"] = "CLOSED_SL"
+                events.append(f"ORDER #{order['ticket']} ditutup simulasi pada SL")
+            elif hit_tp:
+                order["status"] = "CLOSED_TP"
+                events.append(f"ORDER #{order['ticket']} ditutup simulasi pada TP")
+
+    return events
+
+
 def cancel_all():
     count = 0
     for order in PAPER_ORDERS:
@@ -588,7 +667,7 @@ def cancel_all():
 def order_report():
     if not PAPER_ORDERS:
         return "BELUM ADA ORDER DEMO."
-    lines = ["MASTER CALL AI PRO V4.1 - PAPER ORDER LIST"]
+    lines = ["MASTER CALL AI PRO V4.2 - PAPER ORDER LIST"]
     for order in PAPER_ORDERS[-15:]:
         lines.append(
             f"#{order['ticket']} | {order['type']} | "
@@ -611,7 +690,7 @@ def handle_message(message):
 
     if command == "/start":
         send_message(chat_id, """
-🔥 MASTER CALL AI PRO V4.1
+🔥 MASTER CALL AI PRO V4.2
 
 BOT ONLINE
 Mode awal: DEMO
@@ -620,6 +699,7 @@ MT5 Vantage: BELUM TERHUBUNG
 REAL EXECUTION: TERKUNCI
 
 Gunakan ANALISA untuk menguji data pasar.
+Pending BUY STOP/SELL STOP dan SL/TP hanya simulasi internal DEMO.
 """)
 
     elif command in ("/analisa", "📊 ANALISA"):
@@ -632,7 +712,7 @@ Gunakan ANALISA untuk menguji data pasar.
 
     elif command in ("/status", "📋 STATUS"):
         send_message(chat_id, f"""
-MASTER CALL AI PRO V4.1
+MASTER CALL AI PRO V4.2
 BOT: ONLINE
 MARKET: {SYMBOL}
 MODE: {TRADING_MODE}
@@ -693,7 +773,7 @@ REAL EXECUTION: LOCKED
 def main():
     global LAST_UPDATE_ID, LAST_AUTO_SIGNAL
 
-    logging.info("MASTER CALL AI PRO V4.1 STARTED")
+    logging.info("MASTER CALL AI PRO V4.2 STARTED")
     telegram("deleteWebhook", {"drop_pending_updates": "false"})
     telegram("getMe")
 
