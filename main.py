@@ -7,14 +7,14 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==========================================
-# MASTER CALL AI PRO V3.1
-# ICT + SMC + MSNR + SNIPER SCALPING
+# MASTER CALL AI PRO V3.2
+# INSTITUTIONAL + SNIPER + EARLY WARNING
 # ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
-
 SYMBOL = os.getenv("TWELVE_DATA_SYMBOL", "XAU/USD")
+
 AUTO_INTERVAL = max(300, int(os.getenv("AUTO_INTERVAL_SECONDS", "300")))
 MIN_CONFIDENCE = int(os.getenv("MIN_CONFIDENCE", "75"))
 
@@ -28,8 +28,8 @@ TIMEFRAMES = {
 
 CHAT_IDS = set()
 AUTO_ENABLED = True
-LAST_SIGNAL = {}
 LAST_UPDATE_ID = 0
+LAST_ALERT = {}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,23 +37,23 @@ logging.basicConfig(
 )
 
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN belum diatur!")
+    raise RuntimeError("BOT_TOKEN belum diatur")
 
 if not API_KEY:
-    raise RuntimeError("TWELVE_DATA_API_KEY belum diatur!")
+    raise RuntimeError("TWELVE_DATA_API_KEY belum diatur")
 
 
 # ==========================================
-# HTTP REQUEST
+# HTTP
 # ==========================================
 
-def request_json(url, params=None, timeout=20):
+def request_json(url, params=None, timeout=25):
     if params:
         url += "?" + urllib.parse.urlencode(params)
 
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "MasterCallAIPro/3.1"}
+        headers={"User-Agent": "MasterCallAIPro/3.2"}
     )
 
     with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -62,13 +62,17 @@ def request_json(url, params=None, timeout=20):
 
 def telegram(method, data=None):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
-
     body = urllib.parse.urlencode(data or {}).encode()
 
     req = urllib.request.Request(url, data=body)
 
     with urllib.request.urlopen(req, timeout=25) as response:
-        return json.loads(response.read().decode())
+        result = json.loads(response.read().decode())
+
+    if not result.get("ok"):
+        raise RuntimeError(str(result))
+
+    return result
 
 
 def send_message(chat_id, message):
@@ -79,7 +83,7 @@ def send_message(chat_id, message):
 
 
 # ==========================================
-# MARKET DATA
+# CANDLE DATA
 # ==========================================
 
 def get_candles(interval):
@@ -95,7 +99,9 @@ def get_candles(interval):
     )
 
     if "values" not in data:
-        raise RuntimeError(data.get("message", "Data candle tidak tersedia"))
+        raise RuntimeError(
+            data.get("message", "Data candle tidak tersedia")
+        )
 
     candles = []
 
@@ -109,14 +115,14 @@ def get_candles(interval):
         })
 
     if len(candles) < 60:
-        raise RuntimeError("Jumlah candle tidak mencukupi")
+        raise RuntimeError("Candle kurang dari 60")
 
     # Abaikan candle terakhir yang mungkin belum selesai.
     return candles[:-1]
 
 
 # ==========================================
-# TECHNICAL INDICATORS
+# INDICATORS
 # ==========================================
 
 def sma(values, period):
@@ -141,7 +147,7 @@ def atr(candles, period=14):
     return sum(values[-period:]) / min(period, len(values))
 
 
-def trend(candles):
+def get_trend(candles):
     closes = [c["close"] for c in candles]
 
     fast = sma(closes, 20)
@@ -158,7 +164,7 @@ def trend(candles):
 
 
 # ==========================================
-# MARKET STRUCTURE
+# SWING STRUCTURE
 # ==========================================
 
 def get_pivots(candles, window=2):
@@ -186,31 +192,36 @@ def get_pivots(candles, window=2):
     return highs, lows
 
 
-def structure(candles):
+def get_structure(candles):
     highs, lows = get_pivots(candles)
 
     result = {
         "structure": "UNKNOWN",
         "bos": "NONE",
-        "choch": "NONE"
+        "choch": "NONE",
+        "high": None,
+        "low": None
     }
 
     if len(highs) < 2 or len(lows) < 2:
         return result
 
-    last_high = highs[-1][1]
     previous_high = highs[-2][1]
+    last_high = highs[-1][1]
 
-    last_low = lows[-1][1]
     previous_low = lows[-2][1]
+    last_low = lows[-1][1]
 
     close = candles[-1]["close"]
 
-    if last_high < previous_high and last_low < previous_low:
+    if last_high > previous_high and last_low > previous_low:
+        result["structure"] = "HH / HL"
+
+    elif last_high < previous_high and last_low < previous_low:
         result["structure"] = "LH / LL"
 
-    elif last_high > previous_high and last_low > previous_low:
-        result["structure"] = "HH / HL"
+    result["high"] = last_high
+    result["low"] = last_low
 
     if close > last_high:
         result["bos"] = "BULLISH"
@@ -222,7 +233,7 @@ def structure(candles):
 
 
 # ==========================================
-# ICT: FVG
+# FVG
 # ==========================================
 
 def find_fvg(candles):
@@ -231,42 +242,44 @@ def find_fvg(candles):
         third = candles[i]
 
         if first["high"] < third["low"]:
-            return (
-                f"BULLISH FVG "
-                f"{first['high']:.2f}-{third['low']:.2f}"
-            )
+            return {
+                "type": "BULLISH",
+                "low": first["high"],
+                "high": third["low"]
+            }
 
         if first["low"] > third["high"]:
-            return (
-                f"BEARISH FVG "
-                f"{third['high']:.2f}-{first['low']:.2f}"
-            )
+            return {
+                "type": "BEARISH",
+                "low": third["high"],
+                "high": first["low"]
+            }
 
-    return "NONE"
+    return None
 
 
 # ==========================================
-# ICT: LIQUIDITY SWEEP
+# LIQUIDITY SWEEP
 # ==========================================
 
-def liquidity_sweep(candles):
-    recent = candles[-20:-1]
+def find_liquidity(candles):
+    recent = candles[-21:-1]
     last = candles[-1]
 
     previous_high = max(c["high"] for c in recent)
     previous_low = min(c["low"] for c in recent)
 
     if last["high"] > previous_high and last["close"] < previous_high:
-        return "BUY-SIDE LIQUIDITY SWEPT"
+        return "BUY-SIDE SWEPT"
 
     if last["low"] < previous_low and last["close"] > previous_low:
-        return "SELL-SIDE LIQUIDITY SWEPT"
+        return "SELL-SIDE SWEPT"
 
     return "NONE"
 
 
 # ==========================================
-# ICT: SIMPLE ORDER BLOCK
+# ORDER BLOCK
 # ==========================================
 
 def find_order_block(candles):
@@ -280,26 +293,39 @@ def find_order_block(candles):
             current["close"] < current["open"]
             and following["close"] > current["high"]
         ):
-            return f"BULLISH OB {current['low']:.2f}-{current['high']:.2f}"
+            return (
+                "BULLISH",
+                current["low"],
+                current["high"]
+            )
 
         if (
             current["close"] > current["open"]
             and following["close"] < current["low"]
         ):
-            return f"BEARISH OB {current['low']:.2f}-{current['high']:.2f}"
+            return (
+                "BEARISH",
+                current["low"],
+                current["high"]
+            )
 
-    return "NONE"
+    return None
 
 
 # ==========================================
 # MSNR
 # ==========================================
 
-def msnr(candles):
+def get_msnr(candles):
     highs, lows = get_pivots(candles)
 
-    support = min(c[1] for c in lows[-5:]) if lows else candles[-1]["low"]
-    resistance = max(c[1] for c in highs[-5:]) if highs else candles[-1]["high"]
+    support = min(
+        [x[1] for x in lows[-5:]]
+    ) if lows else candles[-1]["low"]
+
+    resistance = max(
+        [x[1] for x in highs[-5:]]
+    ) if highs else candles[-1]["high"]
 
     last = candles[-1]
     previous = candles[-2]
@@ -307,21 +333,15 @@ def msnr(candles):
     setup = "NONE"
 
     if last["close"] > resistance:
-        setup = "BREAKOUT BULLISH"
+        setup = "BULLISH BREAKOUT"
 
     elif last["close"] < support:
-        setup = "BREAKOUT BEARISH"
+        setup = "BEARISH BREAKOUT"
 
-    elif (
-        last["low"] < previous["low"]
-        and last["close"] > previous["low"]
-    ):
+    elif last["low"] < previous["low"] and last["close"] > previous["low"]:
         setup = "BULLISH REJECTION"
 
-    elif (
-        last["high"] > previous["high"]
-        and last["close"] < previous["high"]
-    ):
+    elif last["high"] > previous["high"] and last["close"] < previous["high"]:
         setup = "BEARISH REJECTION"
 
     return support, resistance, setup
@@ -339,7 +359,7 @@ def analyze():
 
         market[name] = {
             "candles": candles,
-            "trend": trend(candles)
+            "trend": get_trend(candles)
         }
 
     h4 = market["H4"]["trend"]
@@ -348,81 +368,96 @@ def analyze():
     m5 = market["M5"]["trend"]
     m1 = market["M1"]["trend"]
 
-    candles = market["M5"]["candles"]
-    candles_m1 = market["M1"]["candles"]
+    c5 = market["M5"]["candles"]
+    c1 = market["M1"]["candles"]
 
-    structure_data = structure(candles)
+    structure5 = get_structure(c5)
+    structure1 = get_structure(c1)
 
-    fvg = find_fvg(candles)
-    liquidity = liquidity_sweep(candles)
-    order_block = find_order_block(candles)
+    fvg = find_fvg(c5)
+    liquidity = find_liquidity(c5)
+    ob = find_order_block(c5)
 
-    support, resistance, setup = msnr(candles)
+    support, resistance, setup = get_msnr(c5)
 
-    price = candles[-1]["close"]
-    volatility = atr(candles)
+    price = c5[-1]["close"]
+    volatility = atr(c5)
 
-    direction = "NONE"
+    institutional = "NONE"
 
     if h4 == "BULLISH" and h1 == "BULLISH":
-        direction = "BUY"
+        institutional = "BUY"
 
     elif h4 == "BEARISH" and h1 == "BEARISH":
-        direction = "SELL"
+        institutional = "SELL"
 
     score = 0
 
-    if direction == "BUY":
-        score += 30 if m15 == "BULLISH" else 0
+    if institutional == "BUY":
+        score += 25 if m15 == "BULLISH" else 0
         score += 20 if m5 == "BULLISH" else 0
         score += 15 if m1 == "BULLISH" else 0
 
-    elif direction == "SELL":
-        score += 30 if m15 == "BEARISH" else 0
+    elif institutional == "SELL":
+        score += 25 if m15 == "BEARISH" else 0
         score += 20 if m5 == "BEARISH" else 0
         score += 15 if m1 == "BEARISH" else 0
 
     if liquidity != "NONE":
         score += 10
 
-    if "FVG" in fvg:
+    if fvg and institutional == fvg["type"]:
         score += 10
 
-    if "OB" in order_block:
+    if ob and institutional == ob[0]:
         score += 10
 
     if setup != "NONE":
-        score += 5
+        score += 10
 
+    score = min(score, 100)
+
+    warning = "NO WARNING"
     signal = "NO TRADE"
 
-    # Sniper trigger harus searah bias dan ada konfirmasi.
-    m1_structure = structure(candles_m1)
+    # EARLY WARNING
+    if institutional == "BUY" and m15 == "BULLISH":
+        warning = "PREPARE BUY"
 
+    elif institutional == "SELL" and m15 == "BEARISH":
+        warning = "PREPARE SELL"
+
+    # SNIPER CONFIRMATION
     if (
-        direction == "BUY"
+        institutional == "BUY"
+        and m15 == "BULLISH"
+        and m5 == "BULLISH"
+        and m1 == "BULLISH"
+        and structure1["bos"] == "BULLISH"
         and score >= MIN_CONFIDENCE
-        and m1_structure["bos"] == "BULLISH"
     ):
-        signal = "BUY"
+        signal = "CONFIRMED BUY"
 
     elif (
-        direction == "SELL"
+        institutional == "SELL"
+        and m15 == "BEARISH"
+        and m5 == "BEARISH"
+        and m1 == "BEARISH"
+        and structure1["bos"] == "BEARISH"
         and score >= MIN_CONFIDENCE
-        and m1_structure["bos"] == "BEARISH"
     ):
-        signal = "SELL"
+        signal = "CONFIRMED SELL"
 
     entry = price
     sl = tp1 = tp2 = tp3 = None
 
-    if signal == "BUY":
+    if signal == "CONFIRMED BUY":
         sl = entry - volatility * 1.5
         tp1 = entry + volatility * 1.5
         tp2 = entry + volatility * 2.5
         tp3 = entry + volatility * 3.5
 
-    elif signal == "SELL":
+    elif signal == "CONFIRMED SELL":
         sl = entry + volatility * 1.5
         tp1 = entry - volatility * 1.5
         tp2 = entry - volatility * 2.5
@@ -430,41 +465,60 @@ def analyze():
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
+    fvg_text = "NONE"
+
+    if fvg:
+        fvg_text = (
+            f"{fvg['type']} FVG "
+            f"{fvg['low']:.2f}-{fvg['high']:.2f}"
+        )
+
+    ob_text = "NONE"
+
+    if ob:
+        ob_text = (
+            f"{ob[0]} OB "
+            f"{ob[1]:.2f}-{ob[2]:.2f}"
+        )
+
     report = f"""
-🔥 MASTER CALL AI PRO V3.1
-INSTITUTIONAL + SNIPER SCALPING
+🔥 MASTER CALL AI PRO V3.2
+INSTITUTIONAL + SNIPER
 
 MARKET: {SYMBOL}
 DATA UTC: {now}
 
-MULTI TIMEFRAME
+INSTITUTIONAL ENGINE
 H4: {h4}
 H1: {h1}
 M15: {m15}
+
+SNIPER ENGINE
 M5: {m5}
 M1: {m1}
 
 ICT / SMC
-STRUCTURE: {structure_data['structure']}
-BOS: {structure_data['bos']}
-CHoCH: {structure_data['choch']}
+STRUCTURE: {structure5['structure']}
+BOS M5: {structure5['bos']}
+BOS M1: {structure1['bos']}
 LIQUIDITY: {liquidity}
 
-FVG: {fvg}
-ORDER BLOCK: {order_block}
+FVG: {fvg_text}
+ORDER BLOCK: {ob_text}
 
 MSNR
 SUPPORT: {support:.2f}
 RESISTANCE: {resistance:.2f}
 SETUP: {setup}
 
-SNIPER ENTRY
 PRICE: {price:.2f}
-SIGNAL: {signal}
+
+EARLY WARNING: {warning}
+FINAL SIGNAL: {signal}
 RULE SCORE: {score}/100
 """
 
-    if signal in ("BUY", "SELL"):
+    if signal in ("CONFIRMED BUY", "CONFIRMED SELL"):
         report += f"""
 ENTRY: {entry:.2f}
 STOP LOSS: {sl:.2f}
@@ -473,8 +527,11 @@ TP2: {tp2:.2f}
 TP3: {tp3:.2f}
 """
 
+    elif warning != "NO WARNING":
+        report += "\nALASAN: Menunggu konfirmasi sniper M1.\n"
+
     else:
-        report += "\nALASAN: Konfirmasi sniper entry belum lengkap.\n"
+        report += "\nALASAN: Setup belum memenuhi syarat.\n"
 
     report += """
 MODE: SIGNAL ONLY / DEMO
@@ -483,7 +540,7 @@ Rule Score bukan probabilitas profit.
 Tidak ada eksekusi order MT5.
 """
 
-    return report, signal, price
+    return report, warning, signal, price
 
 
 # ==========================================
@@ -494,19 +551,18 @@ def handle_message(message):
     global AUTO_ENABLED
 
     chat_id = str(message["chat"]["id"])
-    text = message.get("text", "").strip()
+    command = message.get("text", "").strip().split()[0].lower()
 
-    if text.startswith("/start"):
+    if command == "/start":
         CHAT_IDS.add(chat_id)
 
         send_message(chat_id, """
-🔥 MASTER CALL AI PRO V3.1
+🔥 MASTER CALL AI PRO V3.2
 
-Bot berhasil terhubung!
+BOT ONLINE
 
-Strategi:
 ICT + SMC + MSNR
-Institutional + Sniper Scalping
+INSTITUTIONAL + SNIPER
 
 Perintah:
 /start
@@ -516,29 +572,34 @@ Perintah:
 /auto_off
 """)
 
-    elif text.startswith("/status"):
+    elif command == "/status":
         send_message(chat_id, f"""
-MASTER CALL AI PRO V3.1
+MASTER CALL AI PRO V3.2
 STATUS: ONLINE
 MARKET: {SYMBOL}
 AUTO: {AUTO_ENABLED}
+INTERVAL: {AUTO_INTERVAL} DETIK
 MODE: SIGNAL ONLY / DEMO
 """)
 
-    elif text.startswith("/analisa"):
+    elif command == "/analisa":
         try:
-            report, signal, price = analyze()
+            report, warning, signal, price = analyze()
             send_message(chat_id, report)
+
         except Exception as error:
             logging.exception("Analysis error")
-            send_message(chat_id, f"ANALISIS ERROR:\n{str(error)[:800]}")
+            send_message(
+                chat_id,
+                "ANALYSIS ERROR:\n" + str(error)[:800]
+            )
 
-    elif text.startswith("/auto_on"):
+    elif command == "/auto_on":
         CHAT_IDS.add(chat_id)
         AUTO_ENABLED = True
         send_message(chat_id, "AUTO ANALYSIS AKTIF.")
 
-    elif text.startswith("/auto_off"):
+    elif command == "/auto_off":
         AUTO_ENABLED = False
         send_message(chat_id, "AUTO ANALYSIS DIMATIKAN.")
 
@@ -553,12 +614,13 @@ MODE: SIGNAL ONLY / DEMO
 def main():
     global LAST_UPDATE_ID
 
-    logging.info("MASTER CALL AI PRO V3.1 STARTED")
+    logging.info("MASTER CALL AI PRO V3.2 STARTED")
 
-    telegram("deleteWebhook", {"drop_pending_updates": "false"})
+    telegram("deleteWebhook", {
+        "drop_pending_updates": "false"
+    })
 
-    info = telegram("getMe")
-    logging.info("Bot connected: %s", info)
+    telegram("getMe")
 
     next_auto = time.time() + AUTO_INTERVAL
 
@@ -576,16 +638,21 @@ def main():
                     handle_message(update["message"])
 
             if AUTO_ENABLED and time.time() >= next_auto:
-                for chat_id in list(CHAT_IDS):
+                if CHAT_IDS:
                     try:
-                        report, signal, price = analyze()
+                        report, warning, signal, price = analyze()
 
-                        if signal in ("BUY", "SELL"):
-                            state = f"{signal}_{round(price, 2)}"
+                        state = f"{warning}_{signal}"
 
-                            if LAST_SIGNAL.get(chat_id) != state:
-                                send_message(chat_id, report)
-                                LAST_SIGNAL[chat_id] = state
+                        if state not in ("NO WARNING_NO TRADE",):
+                            if LAST_ALERT.get("all") != state:
+                                for chat_id in list(CHAT_IDS):
+                                    try:
+                                        send_message(chat_id, report)
+                                    except Exception:
+                                        logging.exception("Telegram send error")
+
+                                LAST_ALERT["all"] = state
 
                     except Exception:
                         logging.exception("Auto analysis error")
