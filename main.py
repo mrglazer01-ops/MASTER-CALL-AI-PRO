@@ -21,7 +21,7 @@ logging.basicConfig(
 # ==========================================
 
 TOKEN = (
-    os.getenv("9170799519:AAEqehUEvm79yz_CMDhdftWDU6BnsjAGHi4")
+    os.getenv("9170799519:AAEXPmBaGamSab-N0ciR8_fa9OPu5-xk4iI")
     or os.getenv("TELEGRAM_BOT_TOKEN")
     or os.getenv("TELEGRAM_TOKEN")
     or os.getenv("TOKEN")
