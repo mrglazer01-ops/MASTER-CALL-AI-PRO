@@ -8,17 +8,26 @@ import urllib.error
 from datetime import datetime, timezone
 
 # =========================================================
-# MASTER CALL AI PRO V4.5
-# API CACHE + HTTP 429 PROTECTION
+# MASTER CALL AI PRO V4.6
+# ICT + SMC + MSNR + SNIPER + RISK GUARD
 # DEMO ONLY - REAL EXECUTION LOCKED
 # =========================================================
+
+VERSION = "V4.6"
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 SYMBOL = os.getenv("TWELVE_DATA_SYMBOL", "XAU/USD")
 
-AUTO_INTERVAL = max(300, int(os.getenv("AUTO_INTERVAL_SECONDS", "300")))
-MIN_CONFIDENCE = max(50, min(100, int(os.getenv("MIN_CONFIDENCE", "75"))))
+AUTO_INTERVAL = max(
+    300,
+    int(os.getenv("AUTO_INTERVAL_SECONDS", "300"))
+)
+
+MIN_CONFIDENCE = max(
+    50,
+    min(100, int(os.getenv("MIN_CONFIDENCE", "75")))
+)
 
 TIMEFRAMES = {
     "H4": "4h",
@@ -28,7 +37,6 @@ TIMEFRAMES = {
     "M1": "1min",
 }
 
-# Cache candle dalam detik
 CACHE_TTL = {
     "1min": 60,
     "5min": 60,
@@ -37,8 +45,8 @@ CACHE_TTL = {
     "4h": 900,
 }
 
-CANDLE_CACHE = {}
 API_RETRY_DELAYS = [2, 4, 8]
+CANDLE_CACHE = {}
 
 CHAT_IDS = set()
 LAST_UPDATE_ID = 0
@@ -51,8 +59,16 @@ MT5_CONNECTED = False
 
 MAX_LOT = 0.01
 MAX_OPEN_POSITIONS = 1
+
 PAPER_ORDERS = []
 NEXT_TICKET = 1000
+
+# V4.6 SAFETY
+LAST_PROCESSED_M5_CANDLE = None
+
+MIN_PENDING_ATR_DISTANCE = 0.10
+MAX_PENDING_ATR_DISTANCE = 2.00
+MIN_RISK_REWARD = 1.50
 
 logging.basicConfig(
     level=logging.INFO,
@@ -65,10 +81,14 @@ class RateLimitError(Exception):
 
 
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN belum diatur di Environment Variables.")
+    raise RuntimeError(
+        "BOT_TOKEN belum diatur di Environment Variables."
+    )
 
 if not API_KEY:
-    raise RuntimeError("TWELVE_DATA_API_KEY belum diatur di Environment Variables.")
+    raise RuntimeError(
+        "TWELVE_DATA_API_KEY belum diatur di Environment Variables."
+    )
 
 
 # =========================================================
@@ -76,6 +96,7 @@ if not API_KEY:
 # =========================================================
 
 def telegram(method, data=None):
+
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
 
     req = urllib.request.Request(
@@ -93,18 +114,19 @@ def telegram(method, data=None):
 
 
 def send_message(chat_id, message, keyboard=True):
+
     data = {
         "chat_id": chat_id,
         "text": str(message)[:4000]
     }
 
     if keyboard:
+
         markup = {
             "keyboard": [
                 ["📊 ANALISA", "📋 STATUS"],
                 ["🟢 DEMO MODE", "🔴 REAL MODE"],
                 ["🎯 SNIPER AUTO ON", "⛔ AUTO OFF"],
-                ["🟦 BUY MARKET", "🟥 SELL MARKET"],
                 ["🔵 BUY STOP", "🔴 SELL STOP"],
                 ["📂 OPEN ORDERS", "❌ CANCEL ALL"],
                 ["🛑 STOP ALL"]
@@ -128,15 +150,26 @@ def request_json(url, params=None):
 
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "MasterCallAIPro/4.5"}
+        headers={"User-Agent": "MasterCallAIPro/4.6"}
     )
 
     for attempt in range(4):
-        try:
-            with urllib.request.urlopen(req, timeout=25) as response:
-                data = json.loads(response.read().decode())
 
-            message = str(data.get("message", "")).lower()
+        try:
+
+            with urllib.request.urlopen(
+                req,
+                timeout=25
+            ) as response:
+
+                data = json.loads(
+                    response.read().decode()
+                )
+
+            message = str(
+                data.get("message", "")
+            ).lower()
+
             code = str(data.get("code", ""))
 
             if (
@@ -144,11 +177,13 @@ def request_json(url, params=None):
                 or "too many requests" in message
                 or "rate limit" in message
             ):
+
                 raise RateLimitError(
                     data.get("message", "API rate limit.")
                 )
 
             if data.get("status") == "error":
+
                 raise RuntimeError(
                     data.get("message", "API error.")
                 )
@@ -161,23 +196,29 @@ def request_json(url, params=None):
                 raise
 
             if attempt >= 3:
+
                 raise RateLimitError(
                     "HTTP 429. Batas retry tercapai."
                 )
 
-            retry_after = error.headers.get("Retry-After")
+            retry_after = error.headers.get(
+                "Retry-After"
+            )
 
             try:
+
                 delay = (
                     min(60, max(1, int(retry_after)))
                     if retry_after
                     else API_RETRY_DELAYS[attempt]
                 )
-            except ValueError:
+
+            except (ValueError, TypeError):
+
                 delay = API_RETRY_DELAYS[attempt]
 
             logging.warning(
-                "HTTP 429. Percobaan %s, tunggu %s detik.",
+                "HTTP 429. Retry %s, tunggu %s detik.",
                 attempt + 1,
                 delay
             )
@@ -206,17 +247,19 @@ def get_candles(interval):
     now = time.monotonic()
     cached = CANDLE_CACHE.get(interval)
 
-    # Gunakan cache selama masih berlaku
     if cached:
+
         age = now - cached["time"]
         ttl = CACHE_TTL.get(interval, 60)
 
         if age < ttl:
+
             logging.info(
                 "CACHE HIT %s | %.1f detik",
                 interval,
                 age
             )
+
             return cached["candles"]
 
     logging.info("API REQUEST %s", interval)
@@ -233,13 +276,18 @@ def get_candles(interval):
     )
 
     if "values" not in data:
+
         raise RuntimeError(
-            data.get("message", "Data candle tidak tersedia.")
+            data.get(
+                "message",
+                "Data candle tidak tersedia."
+            )
         )
 
     candles = []
 
     for row in reversed(data["values"]):
+
         candles.append({
             "time": row["datetime"],
             "open": float(row["open"]),
@@ -249,6 +297,7 @@ def get_candles(interval):
         })
 
     if len(candles) < 60:
+
         raise RuntimeError(
             f"Data {interval} kurang dari 60 candle."
         )
@@ -257,7 +306,10 @@ def get_candles(interval):
     candles = candles[:-1]
 
     if len(candles) < 50:
-        raise RuntimeError("Candle tertutup tidak mencukupi.")
+
+        raise RuntimeError(
+            "Candle tertutup tidak mencukupi."
+        )
 
     CANDLE_CACHE[interval] = {
         "time": time.monotonic(),
@@ -272,6 +324,7 @@ def get_candles(interval):
 # =========================================================
 
 def sma(values, period):
+
     if len(values) < period:
         raise ValueError("Data tidak cukup untuk SMA.")
 
@@ -283,6 +336,7 @@ def atr(candles, period=14):
     values = []
 
     for i in range(1, len(candles)):
+
         cur = candles[i]
         prev = candles[i - 1]
 
@@ -302,7 +356,9 @@ def atr(candles, period=14):
 
 def get_trend(candles):
 
-    closes = [c["close"] for c in candles]
+    closes = [
+        c["close"] for c in candles
+    ]
 
     fast = sma(closes, 20)
     slow = sma(closes, 50)
@@ -317,7 +373,7 @@ def get_trend(candles):
 
 
 # =========================================================
-# ICT / SMC
+# ICT / SMC - SWING STRUCTURE
 # =========================================================
 
 def get_pivots(candles, window=2):
@@ -325,23 +381,34 @@ def get_pivots(candles, window=2):
     highs = []
     lows = []
 
-    for i in range(window, len(candles) - window):
+    for i in range(
+        window,
+        len(candles) - window
+    ):
 
         high = candles[i]["high"]
         low = candles[i]["low"]
 
         if all(
             high > candles[j]["high"]
-            for j in range(i - window, i + window + 1)
+            for j in range(
+                i - window,
+                i + window + 1
+            )
             if j != i
         ):
+
             highs.append((i, high))
 
         if all(
             low < candles[j]["low"]
-            for j in range(i - window, i + window + 1)
+            for j in range(
+                i - window,
+                i + window + 1
+            )
             if j != i
         ):
+
             lows.append((i, low))
 
     return highs, lows
@@ -362,8 +429,11 @@ def get_structure(candles):
     if len(highs) < 2 or len(lows) < 2:
         return result
 
-    prev_high, last_high = highs[-2][1], highs[-1][1]
-    prev_low, last_low = lows[-2][1], lows[-1][1]
+    prev_high = highs[-2][1]
+    last_high = highs[-1][1]
+
+    prev_low = lows[-2][1]
+    last_low = lows[-1][1]
 
     last_close = candles[-1]["close"]
     prev_close = candles[-2]["close"]
@@ -372,23 +442,34 @@ def get_structure(candles):
     result["last_swing_low"] = last_low
 
     if last_high > prev_high and last_low > prev_low:
+
         result["structure"] = "HH / HL"
         prior_direction = "BULLISH"
 
     elif last_high < prev_high and last_low < prev_low:
+
         result["structure"] = "LH / LL"
         prior_direction = "BEARISH"
 
     else:
+
         prior_direction = "SIDEWAYS"
 
-    if last_close > last_high and prev_close <= last_high:
+    if (
+        last_close > last_high
+        and prev_close <= last_high
+    ):
+
         result["bos"] = "BULLISH"
 
         if prior_direction == "BEARISH":
             result["choch"] = "BULLISH"
 
-    elif last_close < last_low and prev_close >= last_low:
+    elif (
+        last_close < last_low
+        and prev_close >= last_low
+    ):
+
         result["bos"] = "BEARISH"
 
         if prior_direction == "BULLISH":
@@ -397,79 +478,168 @@ def get_structure(candles):
     return result
 
 
+# =========================================================
+# ICT - FAIR VALUE GAP
+# =========================================================
+
 def find_fvg(candles):
 
-    start = max(2, len(candles) - 25)
+    start = max(2, len(candles) - 30)
 
-    for i in range(len(candles) - 1, start - 1, -1):
+    for i in range(
+        len(candles) - 2,
+        start - 1,
+        -1
+    ):
 
         first = candles[i - 2]
+        middle = candles[i - 1]
         third = candles[i]
 
+        # Bullish FVG
         if first["high"] < third["low"]:
+
+            zone_low = first["high"]
+            zone_high = third["low"]
+
+            mitigated = any(
+                c["low"] <= zone_high
+                for c in candles[i + 1:]
+            )
+
             return {
                 "type": "BULLISH",
-                "low": first["high"],
-                "high": third["low"]
+                "low": zone_low,
+                "high": zone_high,
+                "mitigated": mitigated,
+                "displacement": (
+                    middle["close"] > middle["open"]
+                )
             }
 
+        # Bearish FVG
         if first["low"] > third["high"]:
+
+            zone_low = third["high"]
+            zone_high = first["low"]
+
+            mitigated = any(
+                c["high"] >= zone_low
+                for c in candles[i + 1:]
+            )
+
             return {
                 "type": "BEARISH",
-                "low": third["high"],
-                "high": first["low"]
+                "low": zone_low,
+                "high": zone_high,
+                "mitigated": mitigated,
+                "displacement": (
+                    middle["close"] < middle["open"]
+                )
             }
 
     return None
 
+
+# =========================================================
+# ICT - LIQUIDITY SWEEP
+# =========================================================
 
 def find_liquidity(candles):
 
     recent = candles[-21:-1]
     last = candles[-1]
 
-    if not recent:
+    if len(recent) < 10:
         return "NONE"
 
-    prior_high = max(c["high"] for c in recent)
-    prior_low = min(c["low"] for c in recent)
+    prior_high = max(
+        c["high"] for c in recent
+    )
 
-    if last["high"] > prior_high and last["close"] < prior_high:
+    prior_low = min(
+        c["low"] for c in recent
+    )
+
+    if (
+        last["high"] > prior_high
+        and last["close"] < prior_high
+    ):
+
         return "BUY-SIDE SWEPT"
 
-    if last["low"] < prior_low and last["close"] > prior_low:
+    if (
+        last["low"] < prior_low
+        and last["close"] > prior_low
+    ):
+
         return "SELL-SIDE SWEPT"
 
     return "NONE"
 
 
+# =========================================================
+# ICT - ORDER BLOCK
+# =========================================================
+
 def find_order_block(candles):
 
-    recent = candles[-20:]
+    volatility = atr(candles)
 
-    for i in range(len(recent) - 2, 0, -1):
+    if volatility <= 0:
+        return None
+
+    recent = candles[-30:]
+
+    for i in range(
+        len(recent) - 2,
+        0,
+        -1
+    ):
 
         current = recent[i]
         following = recent[i + 1]
 
+        body = abs(
+            following["close"] - following["open"]
+        )
+
+        # Bullish OB
         if (
             current["close"] < current["open"]
             and following["close"] > current["high"]
+            and body >= volatility * 0.5
         ):
+
+            mitigated = any(
+                c["low"] <= current["high"]
+                for c in recent[i + 2:]
+            )
+
             return {
                 "type": "BULLISH",
                 "low": current["low"],
-                "high": current["high"]
+                "high": current["high"],
+                "mitigated": mitigated
             }
 
+        # Bearish OB
         if (
             current["close"] > current["open"]
             and following["close"] < current["low"]
+            and body >= volatility * 0.5
         ):
+
+            mitigated = any(
+                c["high"] >= current["low"]
+                for c in recent[i + 2:]
+            )
+
             return {
                 "type": "BEARISH",
                 "low": current["low"],
-                "high": current["high"]
+                "high": current["high"],
+                "mitigated": mitigated
             }
 
     return None
@@ -485,31 +655,46 @@ def get_msnr(candles, volatility):
 
     support = (
         min(x[1] for x in lows[-5:])
-        if lows else candles[-1]["low"]
+        if lows
+        else candles[-1]["low"]
     )
 
     resistance = (
         max(x[1] for x in highs[-5:])
-        if highs else candles[-1]["high"]
+        if highs
+        else candles[-1]["high"]
     )
 
     last = candles[-1]
     previous = candles[-2]
 
-    tolerance = max(volatility * 0.20, 0.01)
+    tolerance = max(
+        volatility * 0.20,
+        0.01
+    )
 
     setup = "NONE"
 
     if last["close"] > resistance:
+
         setup = "BULLISH BREAKOUT"
 
     elif last["close"] < support:
+
         setup = "BEARISH BREAKOUT"
 
-    elif last["low"] < previous["low"] and last["close"] > previous["low"]:
+    elif (
+        last["low"] < previous["low"]
+        and last["close"] > previous["low"]
+    ):
+
         setup = "BULLISH REJECTION"
 
-    elif last["high"] > previous["high"] and last["close"] < previous["high"]:
+    elif (
+        last["high"] > previous["high"]
+        and last["close"] < previous["high"]
+    ):
+
         setup = "BEARISH REJECTION"
 
     recent = candles[-4:]
@@ -517,23 +702,39 @@ def get_msnr(candles, volatility):
 
     if len(recent) >= 3:
 
-        before, breakout, retest = recent[-3], recent[-2], recent[-1]
+        breakout = recent[-2]
+        retest = recent[-1]
 
         if (
             breakout["close"] > resistance
-            and abs(retest["low"] - resistance) <= tolerance
+            and abs(
+                retest["low"] - resistance
+            ) <= tolerance
             and retest["close"] > resistance
         ):
-            breakout_retest = "BULLISH BREAKOUT + RETEST"
+
+            breakout_retest = (
+                "BULLISH BREAKOUT + RETEST"
+            )
 
         elif (
             breakout["close"] < support
-            and abs(retest["high"] - support) <= tolerance
+            and abs(
+                retest["high"] - support
+            ) <= tolerance
             and retest["close"] < support
         ):
-            breakout_retest = "BEARISH BREAKOUT + RETEST"
 
-    return support, resistance, setup, breakout_retest
+            breakout_retest = (
+                "BEARISH BREAKOUT + RETEST"
+            )
+
+    return (
+        support,
+        resistance,
+        setup,
+        breakout_retest
+    )
 
 
 # =========================================================
@@ -548,13 +749,17 @@ def candle_confirmation(candles, direction):
     last = candles[-1]
     previous = candles[-2]
 
-    candle_range = max(last["high"] - last["low"], 1e-9)
+    candle_range = max(
+        last["high"] - last["low"],
+        1e-9
+    )
 
     close_position = (
         last["close"] - last["low"]
     ) / candle_range
 
     if direction == "BULLISH":
+
         return (
             last["close"] > last["open"]
             and last["close"] > previous["close"]
@@ -562,6 +767,7 @@ def candle_confirmation(candles, direction):
         )
 
     if direction == "BEARISH":
+
         return (
             last["close"] < last["open"]
             and last["close"] < previous["close"]
@@ -572,13 +778,99 @@ def candle_confirmation(candles, direction):
 
 
 # =========================================================
+# V4.6 RISK GUARD
+# =========================================================
+
+def validate_pending_order(side, result):
+
+    entry = result.get("pending_entry")
+    sl = result.get("pending_sl")
+    tp = result.get("pending_tp2")
+
+    price = result.get("price")
+    volatility = result.get("atr")
+
+    if any(
+        x is None
+        for x in (
+            entry,
+            sl,
+            tp,
+            price,
+            volatility
+        )
+    ):
+
+        return False, "LEVEL ORDER TIDAK LENGKAP."
+
+    if volatility <= 0:
+        return False, "ATR TIDAK VALID."
+
+    if side == "BUY":
+
+        if not sl < price < entry < tp:
+
+            return (
+                False,
+                "BUY STOP harus di atas harga dan SL di bawah entry."
+            )
+
+    elif side == "SELL":
+
+        if not tp < entry < price < sl:
+
+            return (
+                False,
+                "SELL STOP harus di bawah harga dan SL di atas entry."
+            )
+
+    else:
+
+        return False, "ARAH ORDER TIDAK VALID."
+
+    distance = abs(entry - price)
+
+    if (
+        distance
+        < volatility * MIN_PENDING_ATR_DISTANCE
+    ):
+
+        return False, "Jarak pending terlalu dekat."
+
+    if (
+        distance
+        > volatility * MAX_PENDING_ATR_DISTANCE
+    ):
+
+        return False, "Jarak pending terlalu jauh."
+
+    risk = abs(entry - sl)
+    reward = abs(tp - entry)
+
+    if risk <= 0:
+        return False, "RISIKO TIDAK VALID."
+
+    rr = reward / risk
+
+    if rr < MIN_RISK_REWARD:
+
+        return (
+            False,
+            "Risk Reward di bawah batas minimum."
+        )
+
+    return True, f"RISK GUARD OK | RR 1:{rr:.2f}"
+
+
+# =========================================================
 # DEMO ORDER ENGINE
 # =========================================================
 
 def count_open_orders():
 
     return sum(
-        1 for order in PAPER_ORDERS
+        1
+        for order in PAPER_ORDERS
         if order["status"] in ("OPEN", "PENDING")
     )
 
@@ -586,6 +878,7 @@ def count_open_orders():
 def create_order(side, order_type, result):
 
     if TRADING_MODE != "DEMO":
+
         return "REAL MODE BELUM TERSEDIA."
 
     expected = (
@@ -595,37 +888,17 @@ def create_order(side, order_type, result):
     )
 
     if result.get("signal") != expected:
+
         return (
             f"ORDER DITOLAK: FINAL SIGNAL harus {expected}. "
             f"Saat ini: {result.get('signal', 'UNKNOWN')}."
         )
 
     if order_type != side + " STOP":
-        return "ORDER DITOLAK: Hanya pending STOP searah sinyal."
 
-    if count_open_orders() >= MAX_OPEN_POSITIONS:
-        return "Batas order aktif DEMO tercapai."
-
-    keys = (
-        "pending_entry",
-        "pending_sl",
-        "pending_tp1",
-        "pending_tp2",
-        "pending_tp3"
-    )
-
-    if any(result.get(key) is None for key in keys):
-        return "ORDER DITOLAK: Entry/SL/TP belum lengkap."
-
-    entry = result["pending_entry"]
-    sl = result["pending_sl"]
-    tp = result["pending_tp2"]
-
-    if side == "BUY" and not (sl < entry < tp):
-        return "ORDER DITOLAK: Struktur harga BUY tidak valid."
-
-    if side == "SELL" and not (tp < entry < sl):
-        return "ORDER DITOLAK: Struktur harga SELL tidak valid."
+        return (
+            "ORDER DITOLAK: Hanya pending STOP searah sinyal."
+        )
 
     return create_sniper_pending(result)
 
@@ -637,25 +910,20 @@ def create_sniper_pending(result):
     if TRADING_MODE != "DEMO":
         return "REAL MODE TERKUNCI."
 
-    if result["signal"] not in (
+    if result.get("signal") not in (
         "CONFIRMED BUY",
         "CONFIRMED SELL"
     ):
-        return "TIDAK ADA FINAL SIGNAL. Pending tidak dibuat."
+
+        return (
+            "TIDAK ADA FINAL SIGNAL. Pending tidak dibuat."
+        )
 
     if count_open_orders() >= MAX_OPEN_POSITIONS:
-        return "Batas order aktif DEMO tercapai."
 
-    required = (
-        "pending_entry",
-        "pending_sl",
-        "pending_tp1",
-        "pending_tp2",
-        "pending_tp3"
-    )
-
-    if any(result.get(key) is None for key in required):
-        return "Entry/SL/TP tidak lengkap."
+        return (
+            "DITOLAK: Maksimal satu order aktif."
+        )
 
     side = (
         "BUY"
@@ -663,15 +931,17 @@ def create_sniper_pending(result):
         else "SELL"
     )
 
+    valid, reason = validate_pending_order(
+        side,
+        result
+    )
+
+    if not valid:
+        return "RISK GUARD: " + reason
+
     entry = result["pending_entry"]
     sl = result["pending_sl"]
     tp = result["pending_tp2"]
-
-    if side == "BUY" and not (sl < entry < tp):
-        return "Level BUY tidak valid."
-
-    if side == "SELL" and not (tp < entry < sl):
-        return "Level SELL tidak valid."
 
     order_type = side + " STOP"
 
@@ -697,7 +967,8 @@ def create_sniper_pending(result):
         f"ENTRY: {entry:.2f}\n"
         f"SL: {sl:.2f}\n"
         f"TP: {tp:.2f} (TP2)\n"
-        "STATUS: PENDING\n\n"
+        "STATUS: PENDING\n"
+        f"{reason}\n\n"
         "SIMULASI INTERNAL - TIDAK DIKIRIM KE MT5/BROKER."
     )
 
@@ -722,8 +993,13 @@ def update_paper_orders(candle):
             )
 
             if triggered:
+
                 order["status"] = "OPEN"
-                order["activated_at"] = candle.get("time", "")
+
+                order["activated_at"] = candle.get(
+                    "time",
+                    ""
+                )
 
                 events.append(
                     f"PENDING #{order['ticket']} AKTIF sebagai OPEN"
@@ -746,19 +1022,26 @@ def update_paper_orders(candle):
             )
 
             if hit_sl and hit_tp:
+
                 order["status"] = "REVIEW"
+
                 events.append(
-                    f"ORDER #{order['ticket']} REVIEW: SL dan TP tersentuh bersamaan"
+                    f"ORDER #{order['ticket']} REVIEW: "
+                    "SL dan TP tersentuh bersamaan"
                 )
 
             elif hit_sl:
+
                 order["status"] = "CLOSED_SL"
+
                 events.append(
                     f"ORDER #{order['ticket']} ditutup simulasi pada SL"
                 )
 
             elif hit_tp:
+
                 order["status"] = "CLOSED_TP"
+
                 events.append(
                     f"ORDER #{order['ticket']} ditutup simulasi pada TP"
                 )
@@ -766,15 +1049,19 @@ def update_paper_orders(candle):
     return events
 
 
-def cancel_pending_orders(reason="Sinyal tidak lagi valid"):
+def cancel_pending_orders(
+    reason="Sinyal tidak lagi valid"
+):
 
     count = 0
 
     for order in PAPER_ORDERS:
 
         if order["status"] == "PENDING":
+
             order["status"] = "CANCELLED"
             order["cancel_reason"] = reason
+
             count += 1
 
     return count
@@ -786,7 +1073,11 @@ def cancel_all():
 
     for order in PAPER_ORDERS:
 
-        if order["status"] in ("OPEN", "PENDING"):
+        if order["status"] in (
+            "OPEN",
+            "PENDING"
+        ):
+
             order["status"] = "CANCELLED"
             count += 1
 
@@ -798,14 +1089,16 @@ def order_report():
     if not PAPER_ORDERS:
         return "BELUM ADA ORDER DEMO."
 
-    lines = ["MASTER CALL AI PRO V4.5 - PAPER ORDER LIST"]
+    lines = [
+        f"MASTER CALL AI PRO {VERSION} - PAPER ORDER LIST"
+    ]
 
     for order in PAPER_ORDERS[-15:]:
 
         lines.append(
             f"#{order['ticket']} | {order['type']} | "
-            f"ENTRY {order['entry']:.2f} | LOT {order['lot']} | "
-            f"{order['status']}"
+            f"ENTRY {order['entry']:.2f} | "
+            f"LOT {order['lot']} | {order['status']}"
         )
 
     return "\n".join(lines)
@@ -816,6 +1109,8 @@ def order_report():
 # =========================================================
 
 def analyze():
+
+    global LAST_PROCESSED_M5_CANDLE
 
     market = {}
 
@@ -845,7 +1140,23 @@ def analyze():
     volatility = atr(c5)
     price = c5[-1]["close"]
 
-    paper_events = update_paper_orders(c5[-1])
+    # Process M5 candle only once
+    paper_events = []
+
+    current_m5_time = c5[-1]["time"]
+
+    if (
+        current_m5_time
+        != LAST_PROCESSED_M5_CANDLE
+    ):
+
+        paper_events = update_paper_orders(
+            c5[-1]
+        )
+
+        LAST_PROCESSED_M5_CANDLE = (
+            current_m5_time
+        )
 
     structure5 = get_structure(c5)
     structure1 = get_structure(c1)
@@ -866,27 +1177,42 @@ def analyze():
     )
 
     opposite_h4 = (
-        (direction == "BULLISH" and h4 == "BEARISH")
+        (
+            direction == "BULLISH"
+            and h4 == "BEARISH"
+        )
         or
-        (direction == "BEARISH" and h4 == "BULLISH")
+        (
+            direction == "BEARISH"
+            and h4 == "BULLISH"
+        )
     )
 
     warning = "NO WARNING"
 
     if m15 == "BULLISH" and m5 == "BULLISH":
+
         warning = "PREPARE BUY"
 
     elif m15 == "BEARISH" and m5 == "BEARISH":
+
         warning = "PREPARE SELL"
 
-    # RULE SCORE - bukan probabilitas profit
+    # =====================================================
+    # RULE SCORE
+    # BUKAN PROBABILITAS PROFIT
+    # =====================================================
+
     score = 0
 
     if direction == "BULLISH":
 
         score += 15
-        score += 10 if h4 == "BULLISH" else (
-            5 if h4 == "SIDEWAYS" else 0
+
+        score += (
+            10 if h4 == "BULLISH"
+            else 5 if h4 == "SIDEWAYS"
+            else 0
         )
 
         score += 15 if m15 == "BULLISH" else 0
@@ -898,15 +1224,33 @@ def analyze():
             or structure1["bos"] == "BULLISH"
         ) else 0
 
-        score += 10 if liquidity == "SELL-SIDE SWEPT" else 0
-        score += 5 if fvg and fvg["type"] == "BULLISH" else 0
-        score += 5 if ob and ob["type"] == "BULLISH" else 0
+        score += (
+            10
+            if liquidity == "SELL-SIDE SWEPT"
+            else 0
+        )
+
+        score += 5 if (
+            fvg
+            and fvg["type"] == "BULLISH"
+            and not fvg["mitigated"]
+            and fvg["displacement"]
+        ) else 0
+
+        score += 5 if (
+            ob
+            and ob["type"] == "BULLISH"
+            and not ob["mitigated"]
+        ) else 0
 
     elif direction == "BEARISH":
 
         score += 15
-        score += 10 if h4 == "BEARISH" else (
-            5 if h4 == "SIDEWAYS" else 0
+
+        score += (
+            10 if h4 == "BEARISH"
+            else 5 if h4 == "SIDEWAYS"
+            else 0
         )
 
         score += 15 if m15 == "BEARISH" else 0
@@ -918,12 +1262,32 @@ def analyze():
             or structure1["bos"] == "BEARISH"
         ) else 0
 
-        score += 10 if liquidity == "BUY-SIDE SWEPT" else 0
-        score += 5 if fvg and fvg["type"] == "BEARISH" else 0
-        score += 5 if ob and ob["type"] == "BEARISH" else 0
+        score += (
+            10
+            if liquidity == "BUY-SIDE SWEPT"
+            else 0
+        )
+
+        score += 5 if (
+            fvg
+            and fvg["type"] == "BEARISH"
+            and not fvg["mitigated"]
+            and fvg["displacement"]
+        ) else 0
+
+        score += 5 if (
+            ob
+            and ob["type"] == "BEARISH"
+            and not ob["mitigated"]
+        ) else 0
 
     score += 5 if retest != "NONE" else 0
+
     score = min(score, 100)
+
+    # =====================================================
+    # FINAL SIGNAL
+    # =====================================================
 
     signal = "NO TRADE"
 
@@ -931,7 +1295,10 @@ def analyze():
         direction != "NONE"
         and m15 == direction
         and m5 == direction
-        and m1 in (direction, "SIDEWAYS")
+        and m1 in (
+            direction,
+            "SIDEWAYS"
+        )
         and not opposite_h4
     )
 
@@ -943,23 +1310,39 @@ def analyze():
     )
 
     retest_confirmed = (
-        (direction == "BULLISH"
-         and retest == "BULLISH BREAKOUT + RETEST")
+        (
+            direction == "BULLISH"
+            and retest == "BULLISH BREAKOUT + RETEST"
+        )
         or
-        (direction == "BEARISH"
-         and retest == "BEARISH BREAKOUT + RETEST")
+        (
+            direction == "BEARISH"
+            and retest == "BEARISH BREAKOUT + RETEST"
+        )
     )
 
-    sniper_m1_confirmed = candle_confirmation(c1, direction)
-    sniper_m5_confirmed = candle_confirmation(c5, direction)
+    sniper_m1_confirmed = candle_confirmation(
+        c1,
+        direction
+    )
 
+    sniper_m5_confirmed = candle_confirmation(
+        c5,
+        direction
+    )
+
+    # V4.6: BOTH TIMEFRAMES MUST CONFIRM
     sniper_candle_confirmed = (
-        sniper_m1_confirmed or sniper_m5_confirmed
+        sniper_m1_confirmed
+        and sniper_m5_confirmed
     )
 
     if (
         aligned
-        and (structure_confirmed or retest_confirmed)
+        and (
+            structure_confirmed
+            or retest_confirmed
+        )
         and sniper_candle_confirmed
         and score >= MIN_CONFIDENCE
     ):
@@ -970,22 +1353,40 @@ def analyze():
             else "CONFIRMED SELL"
         )
 
-    entry = price
-    sl = tp1 = tp2 = tp3 = None
+    # =====================================================
+    # INDICATIVE TRADE PLAN
+    # =====================================================
 
-    if signal == "CONFIRMED BUY" and volatility > 0:
+    entry = price
+
+    sl = None
+    tp1 = None
+    tp2 = None
+    tp3 = None
+
+    if (
+        signal == "CONFIRMED BUY"
+        and volatility > 0
+    ):
 
         sl = entry - volatility * 1.5
         tp1 = entry + volatility * 1.5
         tp2 = entry + volatility * 2.5
         tp3 = entry + volatility * 3.5
 
-    elif signal == "CONFIRMED SELL" and volatility > 0:
+    elif (
+        signal == "CONFIRMED SELL"
+        and volatility > 0
+    ):
 
         sl = entry + volatility * 1.5
         tp1 = entry - volatility * 1.5
         tp2 = entry - volatility * 2.5
         tp3 = entry - volatility * 3.5
+
+    # =====================================================
+    # PENDING PLAN
+    # =====================================================
 
     pending_type = "NONE"
 
@@ -995,33 +1396,79 @@ def analyze():
     pending_tp2 = None
     pending_tp3 = None
 
-    if direction == "BULLISH" and volatility > 0:
+    if (
+        direction == "BULLISH"
+        and volatility > 0
+    ):
 
         pending_type = "BUY STOP"
 
         pending_entry = (
-            max(c5[-1]["high"], c1[-1]["high"])
+            max(
+                c5[-1]["high"],
+                c1[-1]["high"]
+            )
             + volatility * 0.10
         )
 
-        pending_sl = pending_entry - volatility * 1.5
-        pending_tp1 = pending_entry + volatility * 1.5
-        pending_tp2 = pending_entry + volatility * 2.5
-        pending_tp3 = pending_entry + volatility * 3.5
+        pending_sl = (
+            pending_entry
+            - volatility * 1.5
+        )
 
-    elif direction == "BEARISH" and volatility > 0:
+        pending_tp1 = (
+            pending_entry
+            + volatility * 1.5
+        )
+
+        pending_tp2 = (
+            pending_entry
+            + volatility * 2.5
+        )
+
+        pending_tp3 = (
+            pending_entry
+            + volatility * 3.5
+        )
+
+    elif (
+        direction == "BEARISH"
+        and volatility > 0
+    ):
 
         pending_type = "SELL STOP"
 
         pending_entry = (
-            min(c5[-1]["low"], c1[-1]["low"])
+            min(
+                c5[-1]["low"],
+                c1[-1]["low"]
+            )
             - volatility * 0.10
         )
 
-        pending_sl = pending_entry + volatility * 1.5
-        pending_tp1 = pending_entry - volatility * 1.5
-        pending_tp2 = pending_entry - volatility * 2.5
-        pending_tp3 = pending_entry - volatility * 3.5
+        pending_sl = (
+            pending_entry
+            + volatility * 1.5
+        )
+
+        pending_tp1 = (
+            pending_entry
+            - volatility * 1.5
+        )
+
+        pending_tp2 = (
+            pending_entry
+            - volatility * 2.5
+        )
+
+        pending_tp3 = (
+            pending_entry
+            - volatility * 3.5
+        )
+
+    # =====================================================
+    # EARLY PLAN
+    # =====================================================
 
     plan_entry = price
 
@@ -1030,36 +1477,87 @@ def analyze():
     plan_tp2 = None
     plan_tp3 = None
 
-    if direction == "BULLISH" and warning == "PREPARE BUY" and volatility > 0:
+    if (
+        direction == "BULLISH"
+        and warning == "PREPARE BUY"
+        and volatility > 0
+    ):
 
-        plan_sl = plan_entry - volatility * 1.5
-        plan_tp1 = plan_entry + volatility * 1.5
-        plan_tp2 = plan_entry + volatility * 2.5
-        plan_tp3 = plan_entry + volatility * 3.5
+        plan_sl = (
+            plan_entry
+            - volatility * 1.5
+        )
 
-    elif direction == "BEARISH" and warning == "PREPARE SELL" and volatility > 0:
+        plan_tp1 = (
+            plan_entry
+            + volatility * 1.5
+        )
 
-        plan_sl = plan_entry + volatility * 1.5
-        plan_tp1 = plan_entry - volatility * 1.5
-        plan_tp2 = plan_entry - volatility * 2.5
-        plan_tp3 = plan_entry - volatility * 3.5
+        plan_tp2 = (
+            plan_entry
+            + volatility * 2.5
+        )
+
+        plan_tp3 = (
+            plan_entry
+            + volatility * 3.5
+        )
+
+    elif (
+        direction == "BEARISH"
+        and warning == "PREPARE SELL"
+        and volatility > 0
+    ):
+
+        plan_sl = (
+            plan_entry
+            + volatility * 1.5
+        )
+
+        plan_tp1 = (
+            plan_entry
+            - volatility * 1.5
+        )
+
+        plan_tp2 = (
+            plan_entry
+            - volatility * 2.5
+        )
+
+        plan_tp3 = (
+            plan_entry
+            - volatility * 3.5
+        )
+
+    # =====================================================
+    # REPORT
+    # =====================================================
 
     def zone_text(zone):
 
         if not zone:
             return "NONE"
 
-        return (
-            f"{zone['type']} "
-            f"{zone['low']:.2f}-{zone['high']:.2f}"
+        status = (
+            "MITIGATED"
+            if zone.get("mitigated")
+            else "ACTIVE"
         )
 
-    now = datetime.now(timezone.utc).strftime(
+        return (
+            f"{zone['type']} "
+            f"{zone['low']:.2f}-{zone['high']:.2f} "
+            f"[{status}]"
+        )
+
+    now = datetime.now(
+        timezone.utc
+    ).strftime(
         "%Y-%m-%d %H:%M:%S UTC"
     )
 
     report = f"""
-🔥 MASTER CALL AI PRO V4.5
+🔥 MASTER CALL AI PRO {VERSION}
 
 MARKET: {SYMBOL}
 DATA: Twelve Data
@@ -1094,11 +1592,18 @@ BREAKOUT / RETEST: {retest}
 PRICE: {price:.2f}
 ATR M5: {volatility:.2f}
 
-SNIPER CANDLE M1: {"CONFIRMED" if sniper_m1_confirmed else "NOT_CONFIRMED"}
-SNIPER CANDLE M5: {"CONFIRMED" if sniper_m5_confirmed else "NOT_CONFIRMED"}
+SNIPER CANDLE M1:
+{"CONFIRMED" if sniper_m1_confirmed else "NOT_CONFIRMED"}
+
+SNIPER CANDLE M5:
+{"CONFIRMED" if sniper_m5_confirmed else "NOT_CONFIRMED"}
+
+DUAL CONFIRMATION:
+{"CONFIRMED" if sniper_candle_confirmed else "WAITING"}
 
 EARLY WARNING: {warning}
 FINAL SIGNAL: {signal}
+
 RULE SCORE: {score}/100
 MINIMUM SCORE: {MIN_CONFIDENCE}/100
 """
@@ -1114,7 +1619,10 @@ TP2: {tp2:.2f}
 TP3: {tp3:.2f}
 """
 
-    if warning != "NO WARNING" and plan_sl is not None:
+    if (
+        warning != "NO WARNING"
+        and plan_sl is not None
+    ):
 
         report += f"""
 EARLY PLAN (BUKAN SINYAL ENTRY)
@@ -1127,7 +1635,13 @@ TP3: {plan_tp3:.2f}
 TUNGGU FINAL SIGNAL.
 """
 
-    if signal in ("CONFIRMED BUY", "CONFIRMED SELL") and pending_entry is not None:
+    if (
+        signal in (
+            "CONFIRMED BUY",
+            "CONFIRMED SELL"
+        )
+        and pending_entry is not None
+    ):
 
         report += f"""
 SNIPER PENDING PLAN (SIMULASI DEMO)
@@ -1147,14 +1661,16 @@ TP3: {pending_tp3:.2f}
             + "\n"
         )
 
-    report += """
+    report += f"""
 MODE: DEMO / SIGNAL ONLY
+VERSION: {VERSION}
 Twelve Data bukan harga Bid/Ask broker Vantage.
 Rule Score bukan probabilitas profit atau jaminan akurasi.
 ICT/SMC/MSNR menggunakan deteksi heuristik.
 MT5 Vantage: BELUM TERHUBUNG.
 REAL EXECUTION: TERKUNCI.
 MARKET ORDER: DINONAKTIFKAN.
+AUTO DEFAULT: OFF.
 """
 
     return {
@@ -1194,68 +1710,96 @@ MARKET ORDER: DINONAKTIFKAN.
 
 def handle_message(message):
 
-    global AUTO_TRADING, TRADING_MODE
+    global AUTO_TRADING
+    global TRADING_MODE
+    global LAST_AUTO_SIGNAL
 
     chat_id = str(message["chat"]["id"])
+
     CHAT_IDS.add(chat_id)
 
-    command = message.get("text", "").strip()
+    command = message.get(
+        "text",
+        ""
+    ).strip()
 
     if not command:
         return
 
     if command == "/start":
 
-        send_message(chat_id, """
-🔥 MASTER CALL AI PRO V4.5
+        send_message(chat_id, f"""
+🔥 MASTER CALL AI PRO {VERSION}
 
 BOT: ONLINE
-MARKET: XAUUSD
+MARKET: {SYMBOL}
 MODE: DEMO
 AUTO: OFF
 MT5: NOT CONNECTED
 REAL EXECUTION: LOCKED
 
-V4.5 FEATURES:
+V4.6 FEATURES:
 - HTTP 429 protection
-- Automatic retry
 - Candle cache M1-H4
 - ICT / SMC
+- BOS / CHoCH
+- FVG / Order Block
+- Liquidity Sweep
 - MSNR
-- Sniper analysis
+- Dual Sniper Confirmation
+- Risk Guard
+- Anti-Duplicate
+- Candle Processing Protection
 
 Semua order hanya simulasi DEMO.
 """)
 
-    elif command in ("/analisa", "📊 ANALISA"):
+    elif command in (
+        "/analisa",
+        "📊 ANALISA"
+    ):
 
         try:
+
             result = analyze()
-            send_message(chat_id, result["report"])
-
-        except Exception as error:
-
-            logging.exception("Analysis error")
 
             send_message(
                 chat_id,
-                "ANALYSIS ERROR:\n" + str(error)[:500]
+                result["report"]
             )
 
-    elif command in ("/status", "📋 STATUS"):
+        except Exception as error:
+
+            logging.exception(
+                "Analysis error"
+            )
+
+            send_message(
+                chat_id,
+                "ANALYSIS ERROR:\n"
+                + str(error)[:500]
+            )
+
+    elif command in (
+        "/status",
+        "📋 STATUS"
+    ):
 
         cache_status = []
 
         for interval, item in CANDLE_CACHE.items():
 
-            age = time.monotonic() - item["time"]
+            age = (
+                time.monotonic()
+                - item["time"]
+            )
 
             cache_status.append(
                 f"{interval}: {age:.0f}s"
             )
 
         send_message(chat_id, f"""
-MASTER CALL AI PRO V4.5
+MASTER CALL AI PRO {VERSION}
 
 BOT: ONLINE
 MARKET: {SYMBOL}
@@ -1266,11 +1810,18 @@ ACTIVE PAPER ORDERS: {count_open_orders()}
 MAX LOT: {MAX_LOT}
 REAL EXECUTION: LOCKED
 
+RISK GUARD: ACTIVE
+ANTI DUPLICATE: ACTIVE
+M5 CANDLE GUARD: ACTIVE
+
 CACHE:
 {chr(10).join(cache_status) if cache_status else "BELUM ADA CACHE"}
 """)
 
-    elif command in ("🟢 DEMO MODE", "/demo"):
+    elif command in (
+        "🟢 DEMO MODE",
+        "/demo"
+    ):
 
         TRADING_MODE = "DEMO"
 
@@ -1279,35 +1830,48 @@ CACHE:
             "DEMO MODE AKTIF. Semua order simulasi."
         )
 
-    elif command in ("🔴 REAL MODE", "/real"):
+    elif command in (
+        "🔴 REAL MODE",
+        "/real"
+    ):
 
         send_message(
             chat_id,
             "REAL MODE TERKUNCI. MT5 belum terhubung dan tervalidasi."
         )
 
-    elif command in ("🟢 AUTO ON", "🎯 SNIPER AUTO ON", "/auto_on"):
+    elif command in (
+        "🟢 AUTO ON",
+        "🎯 SNIPER AUTO ON",
+        "/auto_on"
+    ):
 
         AUTO_TRADING = True
 
         send_message(
             chat_id,
-            "AUTO DEMO AKTIF. Pending hanya setelah FINAL SIGNAL terkonfirmasi. Bukan order broker."
+            "AUTO DEMO AKTIF. Pending hanya setelah FINAL SIGNAL dan Risk Guard lolos. Bukan order broker."
         )
 
-    elif command in ("⛔ AUTO OFF", "/auto_off"):
+    elif command in (
+        "⛔ AUTO OFF",
+        "/auto_off"
+    ):
 
         AUTO_TRADING = False
+        LAST_AUTO_SIGNAL = None
 
         send_message(
             chat_id,
             "AUTO TRADING DEMO DIMATIKAN."
         )
 
-    # MARKET ORDER TIDAK BOLEH MEMANGGIL ANALISA
+    # MARKET ORDER DISABLED
     elif command in (
-        "🟦 BUY MARKET", "/buy",
-        "🟥 SELL MARKET", "/sell"
+        "🟦 BUY MARKET",
+        "/buy",
+        "🟥 SELL MARKET",
+        "/sell"
     ):
 
         send_message(
@@ -1317,15 +1881,20 @@ CACHE:
         )
 
     elif command in (
-        "🔵 BUY STOP", "/buystop",
-        "🔴 SELL STOP", "/sellstop"
+        "🔵 BUY STOP",
+        "/buystop",
+        "🔴 SELL STOP",
+        "/sellstop"
     ):
 
         try:
 
             result = analyze()
 
-            if command in ("🔵 BUY STOP", "/buystop"):
+            if command in (
+                "🔵 BUY STOP",
+                "/buystop"
+            ):
 
                 order = create_order(
                     "BUY",
@@ -1341,32 +1910,55 @@ CACHE:
                     result
                 )
 
-            send_message(chat_id, order)
+            send_message(
+                chat_id,
+                order
+            )
 
         except Exception as error:
 
-            logging.exception("Pending order error")
+            logging.exception(
+                "Pending order error"
+            )
 
             send_message(
                 chat_id,
-                "ORDER ERROR: " + str(error)[:400]
+                "ORDER ERROR: "
+                + str(error)[:400]
             )
 
-    elif command in ("📂 OPEN ORDERS", "/orders"):
-
-        send_message(chat_id, order_report())
-
-    elif command in ("❌ CANCEL ALL", "/cancel"):
-
-        send_message(chat_id, cancel_all())
-
-    elif command in ("🛑 STOP ALL", "/stop"):
-
-        AUTO_TRADING = False
+    elif command in (
+        "📂 OPEN ORDERS",
+        "/orders"
+    ):
 
         send_message(
             chat_id,
-            "STOP ALL AKTIF.\nAUTO OFF.\n" + cancel_all()
+            order_report()
+        )
+
+    elif command in (
+        "❌ CANCEL ALL",
+        "/cancel"
+    ):
+
+        send_message(
+            chat_id,
+            cancel_all()
+        )
+
+    elif command in (
+        "🛑 STOP ALL",
+        "/stop"
+    ):
+
+        AUTO_TRADING = False
+        LAST_AUTO_SIGNAL = None
+
+        send_message(
+            chat_id,
+            "STOP ALL AKTIF.\nAUTO OFF.\n"
+            + cancel_all()
         )
 
     else:
@@ -1386,31 +1978,48 @@ def main():
     global LAST_UPDATE_ID
     global LAST_AUTO_SIGNAL
 
-    logging.info("MASTER CALL AI PRO V4.5 STARTED")
+    logging.info(
+        "MASTER CALL AI PRO %s STARTED",
+        VERSION
+    )
 
-    telegram("deleteWebhook", {
-        "drop_pending_updates": "false"
-    })
+    telegram(
+        "deleteWebhook",
+        {
+            "drop_pending_updates": "false"
+        }
+    )
 
     telegram("getMe")
 
-    next_auto = time.time() + AUTO_INTERVAL
+    next_auto = (
+        time.time() + AUTO_INTERVAL
+    )
 
     while True:
 
         try:
 
-            updates = telegram("getUpdates", {
-                "offset": LAST_UPDATE_ID + 1,
-                "timeout": 20
-            })
+            updates = telegram(
+                "getUpdates",
+                {
+                    "offset": LAST_UPDATE_ID + 1,
+                    "timeout": 20
+                }
+            )
 
-            for update in updates.get("result", []):
+            for update in updates.get(
+                "result",
+                []
+            ):
 
                 LAST_UPDATE_ID = update["update_id"]
 
                 if "message" in update:
-                    handle_message(update["message"])
+
+                    handle_message(
+                        update["message"]
+                    )
 
             if time.time() >= next_auto:
 
@@ -1426,9 +2035,13 @@ def main():
                             + result["signal"]
                         )
 
-                        if state != LAST_ALERT.get("state"):
+                        if (
+                            state
+                            != LAST_ALERT.get("state")
+                        ):
 
                             for chat_id in list(CHAT_IDS):
+
                                 send_message(
                                     chat_id,
                                     result["report"]
@@ -1458,11 +2071,14 @@ def main():
 
                         if (
                             active_pending_side
-                            and valid_side != active_pending_side
+                            and valid_side
+                            != active_pending_side
                         ):
 
-                            cancelled = cancel_pending_orders(
-                                "Final signal hilang atau berbalik"
+                            cancelled = (
+                                cancel_pending_orders(
+                                    "Final signal hilang atau berbalik"
+                                )
                             )
 
                             if cancelled:
@@ -1471,7 +2087,9 @@ def main():
 
                                     send_message(
                                         chat_id,
-                                        f"V4.5 SAFETY: {cancelled} pending DEMO dibatalkan kerana sinyal berubah."
+                                        f"{VERSION} SAFETY: "
+                                        f"{cancelled} pending DEMO "
+                                        "dibatalkan kerana sinyal berubah."
                                     )
 
                             LAST_AUTO_SIGNAL = None
@@ -1486,8 +2104,10 @@ def main():
                             and signal != LAST_AUTO_SIGNAL
                         ):
 
-                            order_message = create_sniper_pending(
-                                result
+                            order_message = (
+                                create_sniper_pending(
+                                    result
+                                )
                             )
 
                             for chat_id in list(CHAT_IDS):
@@ -1501,6 +2121,7 @@ def main():
                             LAST_AUTO_SIGNAL = signal
 
                         if signal == "NO TRADE":
+
                             LAST_AUTO_SIGNAL = None
 
                     except Exception:
@@ -1509,11 +2130,15 @@ def main():
                             "Auto analysis error"
                         )
 
-                next_auto = time.time() + AUTO_INTERVAL
+                next_auto = (
+                    time.time() + AUTO_INTERVAL
+                )
 
         except Exception:
 
-            logging.exception("Main loop error")
+            logging.exception(
+                "Main loop error"
+            )
 
             time.sleep(5)
 
