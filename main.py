@@ -1648,14 +1648,24 @@ class TradingViewHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        if self.path != "/health":
-            return self._reply(404, {"ok": False, "error": "not_found"})
+   def do_GET(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+
+        if path != "/health":
+            return self._reply(404, {
+                "ok": False,
+                "error": "not_found"
+            })
+
         return self._reply(200, {
             "ok": True,
             "service": "MASTER CALL AI PRO",
             "version": VERSION,
-            "webhook": "enabled" if TRADINGVIEW_WEBHOOK_SECRET else "secret_not_configured",
+            "webhook": (
+                "enabled"
+                if TRADINGVIEW_WEBHOOK_SECRET
+                else "secret_not_configured"
+            ),
             "execution": "signal_validation_only",
             "real_execution": "locked"
         })
