@@ -5,6 +5,11 @@ import logging
 import urllib.parse
 import urllib.request
 import urllib.error
+import hmac
+import math
+import queue
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 
 # =========================================================
@@ -14,7 +19,7 @@ from datetime import datetime, timezone
 # DEMO ONLY - REAL EXECUTION LOCKED
 # =========================================================
 
-VERSION = "V4.7"
+VERSION = "V4.8.1"
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
@@ -72,6 +77,15 @@ MIN_RISK_REWARD = 1.50
 STATE_FILE = "mastercall_v47_state.json"
 USED_SIGNAL_IDS = set()
 STATE_LOADED = False
+STATE_HEALTHY = False
+
+# TradingView -> webhook -> antrean validasi AI (tidak pernah langsung order)
+TRADINGVIEW_WEBHOOK_SECRET = os.getenv("TRADINGVIEW_WEBHOOK_SECRET", "")
+WEBHOOK_HOST = "0.0.0.0"
+WEBHOOK_PORT = int(os.getenv("PORT", "8080"))
+WEBHOOK_QUEUE = queue.Queue(maxsize=100)
+WEBHOOK_SEEN_IDS = set()
+WEBHOOK_LOCK = threading.Lock()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,6 +109,7 @@ if not API_KEY:
 # =========================================================
 
 def save_safety_state():
+    global STATE_HEALTHY
     state = {
         "version": VERSION,
         "saved_at": datetime.now(timezone.utc).isoformat(),
@@ -113,9 +128,11 @@ def save_safety_state():
             os.fsync(file.fileno())
 
         os.replace(temp_file, STATE_FILE)
+        STATE_HEALTHY = True
         return True
 
     except Exception:
+        STATE_HEALTHY = False
         logging.exception("Gagal menyimpan safety state")
         return False
 
@@ -123,11 +140,12 @@ def save_safety_state():
 def load_safety_state():
     global LAST_PROCESSED_M5_CANDLE
     global NEXT_TICKET, PAPER_ORDERS
-    global USED_SIGNAL_IDS, STATE_LOADED
+    global USED_SIGNAL_IDS, STATE_LOADED, STATE_HEALTHY
 
     if not os.path.exists(STATE_FILE):
         STATE_LOADED = True
-        logging.info("V4.7 safety state baru diinisialisasi")
+        STATE_HEALTHY = save_safety_state()
+        logging.info("Safety state baru diinisialisasi: healthy=%s", STATE_HEALTHY)
         return
 
     try:
@@ -157,13 +175,14 @@ def load_safety_state():
         }
 
         valid_orders = []
+        seen_tickets = set()
 
         for order in orders:
             if not isinstance(order, dict):
-                continue
+                raise ValueError("Record paper order bukan object")
 
             if order.get("status") not in valid_statuses:
-                continue
+                raise ValueError("Status paper order tidak valid")
 
             required = (
                 "ticket", "side", "type",
@@ -171,11 +190,27 @@ def load_safety_state():
             )
 
             if not all(key in order for key in required):
-                continue
+                raise ValueError("Field paper order tidak lengkap")
 
             if order.get("side") not in ("BUY", "SELL"):
-                continue
-
+                raise ValueError("Side paper order tidak valid")
+            expected_type = order["side"] + " STOP"
+            if order.get("type") != expected_type:
+                raise ValueError("Tipe order bukan pending STOP yang valid")
+            ticket = int(order["ticket"])
+            if ticket <= 0 or ticket in seen_tickets:
+                raise ValueError("Ticket order duplikat/tidak valid")
+            seen_tickets.add(ticket)
+            for field in ("entry", "sl", "tp", "lot"):
+                value = float(order[field])
+                if not math.isfinite(value):
+                    raise ValueError("Nilai order tidak finite")
+            if float(order["lot"]) <= 0 or float(order["lot"]) > MAX_LOT:
+                raise ValueError("Lot order melewati batas")
+            if order["side"] == "BUY" and not float(order["sl"]) < float(order["entry"]) < float(order["tp"]):
+                raise ValueError("Level BUY STOP tidak valid")
+            if order["side"] == "SELL" and not float(order["tp"]) < float(order["entry"]) < float(order["sl"]):
+                raise ValueError("Level SELL STOP tidak valid")
             valid_orders.append(order)
 
         LAST_PROCESSED_M5_CANDLE = state.get(
@@ -193,15 +228,17 @@ def load_safety_state():
         )
 
         STATE_LOADED = True
+        STATE_HEALTHY = True
 
         logging.info(
-            "V4.7 safety state restored: %s orders, %s signal IDs",
+            "V4.8.1 safety state restored: %s orders, %s signal IDs",
             len(PAPER_ORDERS),
             len(USED_SIGNAL_IDS)
         )
 
     except Exception:
         STATE_LOADED = False
+        STATE_HEALTHY = False
         logging.exception(
             "SAFETY STATE ERROR - ORDER ENGINE LOCKED"
         )
@@ -814,8 +851,8 @@ def count_open_orders():
 
 
 def create_order(side, order_type, result):
-    if not STATE_LOADED:
-        return "ORDER DIKUNCI: SAFETY STATE BELUM VALID."
+    if not STATE_LOADED or not STATE_HEALTHY:
+        return "ORDER DIKUNCI: SAFETY STATE BELUM VALID/HEALTHY."
 
     if TRADING_MODE != "DEMO":
         return "REAL MODE BELUM TERSEDIA."
@@ -841,8 +878,8 @@ def create_order(side, order_type, result):
 def create_sniper_pending(result):
     global NEXT_TICKET
 
-    if not STATE_LOADED:
-        return "ORDER DIKUNCI: SAFETY STATE BELUM VALID."
+    if not STATE_LOADED or not STATE_HEALTHY:
+        return "ORDER DIKUNCI: SAFETY STATE BELUM VALID/HEALTHY."
 
     if TRADING_MODE != "DEMO":
         return "REAL MODE TERKUNCI."
@@ -1451,7 +1488,7 @@ AUTO: OFF
 MT5: NOT CONNECTED
 REAL EXECUTION: LOCKED
 
-V4.7 FEATURES:
+V4.8.1 FEATURES:
 - HTTP 429 protection
 - Candle cache M1-H4
 - ICT / SMC / MSNR
@@ -1500,11 +1537,13 @@ MAX LOT: {MAX_LOT}
 REAL EXECUTION: LOCKED
 
 RISK GUARD: ACTIVE
-ANTI DUPLICATE: {"ACTIVE" if STATE_LOADED else "LOCKED"}
-M5 CANDLE GUARD: {"ACTIVE" if STATE_LOADED else "LOCKED"}
+ANTI DUPLICATE: {"ACTIVE" if STATE_LOADED and STATE_HEALTHY else "LOCKED"}
+M5 CANDLE GUARD: {"ACTIVE" if STATE_LOADED and STATE_HEALTHY else "LOCKED"}
 
-PERSISTENT SAFETY: {"LOADED" if STATE_LOADED else "ERROR"}
+PERSISTENT SAFETY: {"HEALTHY" if STATE_LOADED and STATE_HEALTHY else "ERROR/LOCKED"}
 USED SIGNAL IDS: {len(USED_SIGNAL_IDS)}
+WEBHOOK SECRET: {"CONFIGURED" if TRADINGVIEW_WEBHOOK_SECRET else "NOT CONFIGURED"}
+WEBHOOK QUEUE: {WEBHOOK_QUEUE.qsize()}
 LAST M5 CANDLE: {LAST_PROCESSED_M5_CANDLE or "NONE"}
 
 CACHE:
@@ -1593,6 +1632,123 @@ CACHE:
 
 
 # =========================================================
+# TRADINGVIEW WEBHOOK - ALERT VALIDATION ONLY
+# TradingView tidak dapat mengirim order ke broker melalui endpoint ini.
+# =========================================================
+
+class TradingViewHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        logging.info("WEBHOOK %s", fmt % args)
+
+    def _reply(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path != "/health":
+            return self._reply(404, {"ok": False, "error": "not_found"})
+        return self._reply(200, {
+            "ok": True,
+            "service": "MASTER CALL AI PRO",
+            "version": VERSION,
+            "webhook": "enabled" if TRADINGVIEW_WEBHOOK_SECRET else "secret_not_configured",
+            "execution": "signal_validation_only",
+            "real_execution": "locked"
+        })
+
+    def do_POST(self):
+        if self.path != "/tradingview":
+            return self._reply(404, {"ok": False, "error": "not_found"})
+        if not TRADINGVIEW_WEBHOOK_SECRET:
+            return self._reply(503, {"ok": False, "error": "webhook_secret_not_configured"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 8192:
+                return self._reply(413, {"ok": False, "error": "invalid_body_size"})
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                return self._reply(400, {"ok": False, "error": "json_object_required"})
+            supplied = str(payload.pop("secret", ""))
+            if not hmac.compare_digest(supplied, TRADINGVIEW_WEBHOOK_SECRET):
+                return self._reply(401, {"ok": False, "error": "unauthorized"})
+            symbol = str(payload.get("symbol", "")).upper().replace(" ", "")
+            if symbol not in ("XAUUSD", "XAU/USD", "OANDA:XAUUSD", "GOLD"):
+                return self._reply(400, {"ok": False, "error": "symbol_not_supported"})
+            action = str(payload.get("action", "")).upper().strip()
+            if action not in ("BUY", "SELL", "NO TRADE"):
+                return self._reply(400, {"ok": False, "error": "invalid_action"})
+            alert_id = str(payload.get("id", "")).strip()
+            if not alert_id or len(alert_id) > 120:
+                return self._reply(400, {"ok": False, "error": "valid_id_required"})
+            with WEBHOOK_LOCK:
+                if alert_id in WEBHOOK_SEEN_IDS:
+                    return self._reply(200, {"ok": True, "status": "duplicate_ignored"})
+                if WEBHOOK_QUEUE.full():
+                    return self._reply(429, {"ok": False, "error": "queue_full"})
+                WEBHOOK_SEEN_IDS.add(alert_id)
+                if len(WEBHOOK_SEEN_IDS) > 3000:
+                    WEBHOOK_SEEN_IDS.clear()
+                    WEBHOOK_SEEN_IDS.add(alert_id)
+                WEBHOOK_QUEUE.put_nowait({
+                    "id": alert_id,
+                    "symbol": symbol,
+                    "action": action,
+                    "timeframe": str(payload.get("timeframe", "unknown"))[:20],
+                    "received_at": datetime.now(timezone.utc).isoformat()
+                })
+            return self._reply(202, {"ok": True, "status": "queued_for_ai_validation"})
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            return self._reply(400, {"ok": False, "error": "invalid_json"})
+        except Exception:
+            logging.exception("TradingView webhook handler error")
+            return self._reply(500, {"ok": False, "error": "internal_error"})
+
+
+def start_webhook_server():
+    try:
+        server = ThreadingHTTPServer((WEBHOOK_HOST, WEBHOOK_PORT), TradingViewHandler)
+        logging.info("TradingView webhook listening on %s:%s", WEBHOOK_HOST, WEBHOOK_PORT)
+        server.serve_forever()
+    except Exception:
+        logging.exception("TradingView webhook server failed to start")
+
+
+def validate_tradingview_queue(result):
+    """Cocokkan alert TradingView dengan hasil analisis internal terbaru."""
+    while True:
+        try:
+            alert = WEBHOOK_QUEUE.get_nowait()
+        except queue.Empty:
+            break
+        action = alert["action"]
+        expected = (
+            "CONFIRMED BUY" if action == "BUY" else
+            "CONFIRMED SELL" if action == "SELL" else "NO TRADE"
+        )
+        accepted = result.get("signal") == expected
+        verdict = "VALIDATED" if accepted else "REJECTED / MISMATCH"
+        note = (
+            f"TRADINGVIEW {verdict}\n"
+            f"ID: {alert['id']}\n"
+            f"ACTION: {action}\n"
+            f"TIMEFRAME: {alert['timeframe']}\n"
+            f"AI FINAL SIGNAL: {result.get('signal')}\n"
+            f"RULE SCORE: {result.get('score')}/100\n"
+            "Tidak ada order broker yang dikirim."
+        )
+        for chat_id in list(CHAT_IDS):
+            try:
+                send_message(chat_id, note)
+            except Exception:
+                logging.exception("Gagal mengirim hasil validasi TradingView")
+        WEBHOOK_QUEUE.task_done()
+
+
+# =========================================================
 # MAIN LOOP
 # =========================================================
 
@@ -1637,6 +1793,7 @@ def main():
                 if CHAT_IDS:
                     try:
                         result = analyze()
+                        validate_tradingview_queue(result)
 
                         state = (
                             result["warning"]
@@ -1695,6 +1852,7 @@ def main():
                             AUTO_TRADING
                             and TRADING_MODE == "DEMO"
                             and STATE_LOADED
+            and STATE_HEALTHY
                             and signal in (
                                 "CONFIRMED BUY",
                                 "CONFIRMED SELL"
@@ -1725,4 +1883,5 @@ def main():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=start_webhook_server, daemon=True).start()
     main()
