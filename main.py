@@ -1648,7 +1648,7 @@ class TradingViewHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-   def do_GET(self):
+        def do_GET(self):
         path = self.path.split("?", 1)[0].rstrip("/")
 
         if path != "/health":
